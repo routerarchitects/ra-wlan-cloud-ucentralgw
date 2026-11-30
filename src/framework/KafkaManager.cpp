@@ -4,6 +4,9 @@
 
 #include "KafkaManager.h"
 
+#include <string_view>
+
+#include "Poco/String.h"
 #include "fmt/format.h"
 #include "framework/MicroServiceFuncs.h"
 #include "cppkafka/utils/consumer_dispatcher.h"
@@ -103,8 +106,15 @@ namespace OpenWifi {
 				auto Msg = dynamic_cast<KafkaMessage *>(Note.get());
 				if (Msg != nullptr) {
 					auto NewMessage = cppkafka::MessageBuilder(Msg->Topic());
-					NewMessage.key(Msg->Key());
-					NewMessage.partition(0);
+					std::string ConnectionKey;
+					if (std::string_view(Msg->Topic()) == KafkaTopics::CONNECTION) {
+						ConnectionKey = Poco::trim(Poco::toLower(Msg->Key()));
+						// Keep unidentified connections on partition 0.
+						NewMessage.key(ConnectionKey)
+							.partition(ConnectionKey.empty() ? 0 : RD_KAFKA_PARTITION_UA);
+					} else {
+						NewMessage.key(Msg->Key()).partition(0);
+					}
 					NewMessage.payload(Msg->Payload());
 					Producer.produce(NewMessage);
 					if (Queue_.size() < 100) {
