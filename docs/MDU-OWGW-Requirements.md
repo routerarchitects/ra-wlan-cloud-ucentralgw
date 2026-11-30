@@ -26,7 +26,7 @@ This document specifies required behavior, not verified existing functionality. 
 
 ### Recovery and compatibility
 
-- **MDU-GW-07:** Handle transient delivery failure, reconnect and timeout without reporting false application. Coordinate retry status so MDU does not duplicate in-flight deployments.
+- **MDU-GW-07:** Handle transient delivery failure, reconnect and timeout without reporting false application. Coordinate retry status so MDU does not duplicate in-flight deployments. Prevent stale configuration delivery and retries from superseding newer desired configurations, including after device reconnect.
 - **MDU-GW-08:** Protect device/control-plane credentials and configuration; use existing authorized service/device communication. Preserve AP/switch and existing gateway configuration behavior.
 
 ## 3. Interfaces and communication
