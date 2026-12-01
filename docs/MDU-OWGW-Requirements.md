@@ -15,18 +15,18 @@ This document specifies required behavior, not verified existing functionality. 
 ### Configuration delivery
 
 - **MDU-GW-01:** Reuse existing uCentral device command path for complete OLG configuration from OWPROV. Maintain command queue, delivery, timeout and retry responsibilities.
-- **MDU-GW-02:** Preserve configuration identity and gateway serial correlation across delivery, retry and reconnect; avoid treating queued or delivered command as successful application.
-- **MDU-GW-03:** Receive actual OLG configuration application result and publish explicit success/failure semantics. Validate result corresponds to the intended gateway/configuration identity.
+- **MDU-GW-02:** Reuse the existing numeric uCentral configuration `uuid` as the sole configuration ordering identifier; do not introduce configurationRevision. Allocate UUIDs strictly, durably and uniquely per gateway across concurrent requests/service replicas and clock changes, preventing duplicate or regressing values. Preserve the original UUID and exact corresponding configuration content throughout delivery, retry, reconnect and restart; queued or delivered commands are not proof of application.
+- **MDU-GW-03:** Receive the actual OLG application result and publish explicit success/failure semantics correlated to gateway serial, original uCentral UUID and configuration identity/content. Preserve this correlation across reconnect/restart and require stale configuration rejection at the OLG application boundary, including after OLG reboot.
 
 ### Kafka and reconciliation
 
 - **MDU-GW-04:** Reuse proposed device_event_queue keyed by OLG serial. Publish confirmed application result with serial, configuration identity, timestamp and status; distinguish failure from success.
-- **MDU-GW-05:** Support REST reconciliation of missing, ambiguous or failed notifications so MDU/OWPROV can resolve actual applied configuration. Expose sufficient correlation for determining included policy; UUID comparison alone cannot prove apartment policy.
-- **MDU-GW-06:** Preserve desired versus applied state correlation with OWPROV; do not overwrite authoritative desired policy or independently determine subscriber entitlement.
+- **MDU-GW-05:** Support REST reconciliation of missing, ambiguous or failed notifications so MDU/OWPROV can resolve the actual applied uCentral UUID and corresponding configuration. Expose sufficient durable correlation for determining included apartment policy; numeric UUID comparison alone cannot prove the required policy was applied.
+- **MDU-GW-06:** Preserve desired, delivered and actually applied configuration identity/content correlation with OWPROV across service restart. Do not overwrite authoritative desired policy, allocate a new UUID merely for retry, or independently determine subscriber entitlement.
 
 ### Recovery and compatibility
 
-- **MDU-GW-07:** Handle transient delivery failure, reconnect and timeout without reporting false application. Coordinate retry status so MDU does not duplicate in-flight deployments. Prevent stale configuration delivery and retries from superseding newer desired configurations, including after device reconnect.
+- **MDU-GW-07:** Handle transient delivery failure, reconnect and timeout without reporting false application. Coordinate retry status so MDU does not duplicate in-flight deployments. Prevent stale queued, delivered or retried configurations from superseding newer desired/applied configurations, including after controller restart, device reconnect or OLG reboot; preserve the original UUID/content for legitimate retries.
 - **MDU-GW-08:** Protect device/control-plane credentials and configuration; use existing authorized service/device communication. Preserve AP/switch and existing gateway configuration behavior.
 
 ## 3. Interfaces and communication
@@ -57,12 +57,14 @@ Depends on OLG truthful application result and OWPROV desired configuration iden
 | ID | Scenario and expected result |
 | --- | --- |
 | AC-GW-01 | Queued/delivered but unapplied command never generates success confirmation (P09). |
-| AC-GW-02 | Confirmed applied result includes correct serial/config identity; failure clearly reported (P09). |
+| AC-GW-02 | Confirmed applied result includes correct serial, existing uCentral UUID and configuration identity; failure clearly reported (P09). |
 | AC-GW-03 | Missing/ambiguous notification can be reconciled through authorized lookup. |
 | AC-GW-04 | Reconnect, timeout and retry do not falsely complete activation or duplicate unrelated configuration. |
 | AC-GW-05 | Concurrent/superseding config results remain distinguishable; MDU can validate required policy (P09–P10). |
 | AC-GW-06 | Existing AP/switch/gateway workflows remain compatible. |
+| AC-GW-07 | Concurrent generation cannot allocate duplicate/regressing UUIDs; ordering survives controller/gateway restart and clock regression without a separate configurationRevision. |
+| AC-GW-08 | Retry preserves original UUID/content, and an older queued/retried configuration cannot overwrite newer applied configuration after reconnect or reboot. |
 
 ## 7. Contract finalization / open items
 
-Verify current OWGW configuration-change event and OLG response semantics; do not assume existing event is application confirmation. Finalize event names/schema, delivery guarantees and REST reconciliation contract.
+Existing code already embeds a numeric uCentral `uuid`, but inspected allocation paths derive values from wall-clock seconds and do not by themselves demonstrate atomic cross-replica allocation, immunity to clock regression, or durable strict ordering. Verify/improve those guarantees without adding configurationRevision. Verify current OWGW configuration-change event, retry identity preservation, persistent applied-state correlation and OLG stale-UUID rejection after reboot; do not assume an existing event or delivery acknowledgement is application confirmation. Finalize event names/schema, delivery guarantees and REST reconciliation contract.
