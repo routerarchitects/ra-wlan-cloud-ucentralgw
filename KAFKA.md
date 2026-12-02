@@ -6,7 +6,7 @@ Currently, most telemetry and reports created in the gateway will be issues as t
 your Kafka service with the following topics:
 - `healthcheck` : These are the `healthcheck` report sent from the AP.
 - `state` : This is emitted for every `state` report coming from the AP. This state report contains all the information of state reports.
-- `connection` : This is emitted whenever a device connects to the gateway. The report contains all ths information about the connection. 
+- `connection` carries connect, WebSocket ping, and disconnect events. Kafka routes them by the trimmed, lowercase device serial so they share a partition for a given serial at a fixed partition count. Provision this topic with multiple partitions before starting the gateway. For an existing topic, quiesce the previous producers and drain partition 0 before enabling keyed routing.
 - `wifiscan` : Whenever a `wifiscan` report is generated, it will be submitted here.
 - `alerts` : Alerts originating from devices (future use).
 - `command` : Allow to send commands (future use).
