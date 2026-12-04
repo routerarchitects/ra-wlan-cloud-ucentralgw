@@ -11,6 +11,10 @@
 //	Arilia Wireless Inc.
 //
 
+#include <charconv>
+#include <cstdint>
+#include <limits>
+
 #include "Poco/Array.h"
 #include "Poco/JSON/Stringifier.h"
 
@@ -87,6 +91,31 @@ namespace OpenWifi {
 			}
 		}
 
+		std::string after;
+		if (HasParameter("after", after) && !after.empty()) {
+			if (!Utils::ValidSerialNumber(after)) {
+				return BadRequest(RESTAPI::Errors::MissingOrInvalidParameters);
+			}
+			Poco::toLowerInPlace(after);
+		}
+
+		std::optional<uint64_t> modifiedAfter;
+		std::string modifiedAfterRaw;
+		if (HasParameter("modifiedAfter", modifiedAfterRaw)) {
+			uint64_t watermark = 0;
+			const auto end = modifiedAfterRaw.data() + modifiedAfterRaw.size();
+			const auto parsed = std::from_chars(modifiedAfterRaw.data(), end, watermark);
+			if (parsed.ec != std::errc{} || parsed.ptr != end ||
+				watermark > std::numeric_limits<int64_t>::max()) {
+				return BadRequest(RESTAPI::Errors::MissingOrInvalidParameters);
+			}
+			modifiedAfter = watermark;
+		}
+		const bool inventoryPage = !after.empty() || modifiedAfter.has_value();
+		if (inventoryPage && Poco::icompare(Poco::trim(OrderBy), "ORDER BY serialNumber ASC") != 0) {
+			return BadRequest(RESTAPI::Errors::MissingOrInvalidParameters);
+		}
+
 		auto platform = Poco::toLower(GetParameter("platform", ""));
 		auto serialOnly = GetBoolParameter(RESTAPI::Protocol::SERIALONLY, false);
 		auto deviceWithStatus = GetBoolParameter(RESTAPI::Protocol::DEVICEWITHSTATUS, false);
@@ -132,12 +161,18 @@ namespace OpenWifi {
 
 		} else if (QB_.CountOnly) {
 			uint64_t Count = 0;
-			if (StorageService()->GetDeviceCount(Count, platform)) {
-				return ReturnCountOnly(Count);
+			if (!StorageService()->GetDeviceCount(Count, platform, !inventoryPage || includeProvisioned,
+												  after, modifiedAfter)) {
+				return InternalError(RESTAPI::Errors::InternalError);
 			}
+			return ReturnCountOnly(Count);
 		} else if (serialOnly) {
 			std::vector<std::string> SerialNumbers;
-			StorageService()->GetDeviceSerialNumbers(QB_.Offset, QB_.Limit, SerialNumbers, OrderBy, platform, includeProvisioned);
+			if (!StorageService()->GetDeviceSerialNumbers(QB_.Offset, QB_.Limit, SerialNumbers, OrderBy,
+														   platform, includeProvisioned, after,
+														   modifiedAfter)) {
+				return InternalError(RESTAPI::Errors::InternalError);
+			}
 			Poco::JSON::Array Objects;
 			for (const auto &i : SerialNumbers) {
 				Objects.add(i);
@@ -155,7 +190,10 @@ namespace OpenWifi {
 			RetObj.set("serialNumbers", Objects);
 		} else {
 			std::vector<GWObjects::Device> Devices;
-			StorageService()->GetDevices(QB_.Offset, QB_.Limit, Devices, OrderBy, platform, includeProvisioned);
+			if (!StorageService()->GetDevices(QB_.Offset, QB_.Limit, Devices, OrderBy, platform,
+											   includeProvisioned, after, modifiedAfter)) {
+				return InternalError(RESTAPI::Errors::InternalError);
+			}
 			Poco::JSON::Array Objects;
 			for (const auto &i : Devices) {
 				Poco::JSON::Object Obj;

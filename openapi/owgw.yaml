@@ -1687,6 +1687,24 @@ paths:
       operationId: getDeviceList
       parameters:
         - in: query
+          name: after
+          description: >
+            Return serial numbers strictly after this serial number in ascending order.
+            Omit for the first page. A non-empty cursor takes precedence over offset.
+          schema:
+            type: string
+          example: "00000000000a"
+        - in: query
+          name: modifiedAfter
+          description: >
+            Return devices modified at or after this Unix timestamp in seconds.
+            Omit or set to zero for a full list. Pass the same value on subsequent
+            pages, using the preceding page's last serial number as after.
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+        - in: query
           description: Pagination start (starts at 1. If not specified, 1 is assumed)
           name: offset
           schema:
@@ -1727,7 +1745,7 @@ paths:
           schema:
             type: boolean
         - in: query
-          description: return extended information
+          description: Sort order. Cursor and delta queries use serialNumber:a.
           name: orderBy
           schema:
             type: string

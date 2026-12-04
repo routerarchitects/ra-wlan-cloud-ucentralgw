@@ -185,18 +185,60 @@ namespace OpenWifi {
 		R.set<32>(D.ipAddress);
 	}
 
-	bool Storage::GetDeviceCount(uint64_t &Count, const std::string &platform) {
+	namespace {
+		std::string BuildDevicesWhereClause(const std::string &platform, bool includeProvisioned,
+											const std::string &after,
+											std::optional<uint64_t> modifiedAfter) {
+			std::vector<std::string> conditions;
+			if (!platform.empty())
+				conditions.emplace_back("DeviceType=?");
+			if (!includeProvisioned)
+				conditions.emplace_back("entity='' and venue=''");
+			if (modifiedAfter.has_value() && *modifiedAfter > 0)
+				conditions.emplace_back("modified>=?");
+			if (!after.empty())
+				conditions.emplace_back("SerialNumber>?");
+
+			if (conditions.empty())
+				return "";
+
+			std::string whereClause = "WHERE " + conditions[0];
+			for (size_t idx = 1; idx < conditions.size(); ++idx) {
+				whereClause += " AND " + conditions[idx];
+			}
+			return whereClause;
+		}
+
+		void BindDevicesWhereParams(Poco::Data::Statement &Stmt, std::string &platformCopy,
+									uint64_t &modifiedAfterCopy, std::string &afterCopy,
+									bool hasPlatform, bool hasModifiedAfter, bool hasAfter) {
+			if (hasPlatform)
+				Stmt, Poco::Data::Keywords::use(platformCopy);
+			if (hasModifiedAfter)
+				Stmt, Poco::Data::Keywords::use(modifiedAfterCopy);
+			if (hasAfter)
+				Stmt, Poco::Data::Keywords::use(afterCopy);
+		}
+	} // namespace
+
+	bool Storage::GetDeviceCount(uint64_t &Count, const std::string &platform,
+								 bool includeProvisioned, const std::string &after,
+								 std::optional<uint64_t> modifiedAfter) {
 		try {
 			Poco::Data::Session Sess = Pool_->get();
 			Poco::Data::Statement Select(Sess);
 
-			if(!platform.empty()) {
-				std::string st{"SELECT COUNT(*) FROM Devices WHERE DeviceType='" + platform + "'"};
-				Select << st, Poco::Data::Keywords::into(Count);
-			} else {
-				std::string st{"SELECT COUNT(*) FROM Devices"};
-				Select << st, Poco::Data::Keywords::into(Count);
-			}
+			std::string platformCopy = platform;
+			std::string afterCopy = after;
+			uint64_t modifiedAfterCopy = modifiedAfter.value_or(0);
+			const bool hasModifiedAfter = modifiedAfter.has_value() && *modifiedAfter > 0;
+			const std::string whereClause =
+				BuildDevicesWhereClause(platform, includeProvisioned, after, modifiedAfter);
+			std::string st = fmt::format("SELECT COUNT(*) FROM Devices {}", whereClause);
+
+			Select << ConvertParams(st), Poco::Data::Keywords::into(Count);
+			BindDevicesWhereParams(Select, platformCopy, modifiedAfterCopy, afterCopy,
+								   !platform.empty(), hasModifiedAfter, !after.empty());
 			Select.execute();
 			return true;
 		} catch (const Poco::Exception &E) {
@@ -208,37 +250,31 @@ namespace OpenWifi {
 	bool Storage::GetDeviceSerialNumbers(uint64_t From, uint64_t HowMany,
 										 std::vector<std::string> &SerialNumbers,
 										 const std::string &orderBy,
-										 const std::string &platform, bool includeProvisioned) {
+										 const std::string &platform, bool includeProvisioned,
+										 const std::string &after,
+										 std::optional<uint64_t> modifiedAfter) {
 		try {
 			Poco::Data::Session Sess = Pool_->get();
 			Poco::Data::Statement Select(Sess);
 
-			std::string st;
-			std::string whereClause = "";
-			if (!platform.empty()) {
-				if (includeProvisioned == false) {
-					//whereClause = fmt::format("WHERE entity='' and venue='' and DeviceType='" + platform + "'");
-					whereClause = fmt::format("WHERE entity='' and venue='' and DeviceType='{}'", platform);
-				} else {
-					//whereClause = fmt::format("WHERE DeviceType='" + platform + "'");
-					whereClause = fmt::format("WHERE DeviceType='{}'", platform);
-				}
-				//st = "SELECT SerialNumber From Devices WHERE DeviceType='" + platform + "' ";
-			} else {
-				if (includeProvisioned == false) {
-					whereClause = fmt::format("WHERE entity='' and venue=''");
-				}
-				//st = "SELECT SerialNumber From Devices ";
-			}
+			std::string platformCopy = platform;
+			std::string afterCopy = after;
+			uint64_t modifiedAfterCopy = modifiedAfter.value_or(0);
+			const bool hasModifiedAfter = modifiedAfter.has_value() && *modifiedAfter > 0;
+			const std::string whereClause =
+				BuildDevicesWhereClause(platform, includeProvisioned, after, modifiedAfter);
+			const std::string orderClause =
+				orderBy.empty() ? " ORDER BY SerialNumber ASC " : orderBy;
+			const std::string rangeClause =
+				after.empty() ? ComputeRange(From, HowMany)
+							  : " LIMIT " + std::to_string(HowMany) + " ";
 
-			st = fmt::format("SELECT SerialNumber From Devices {}", whereClause);
+			std::string st = fmt::format("SELECT SerialNumber FROM Devices {} {} {}", whereClause,
+										 orderClause, rangeClause);
 
-			if (orderBy.empty())
-				st += " ORDER BY SerialNumber ASC ";
-			else
-				st += orderBy;
-
-			Select << st + ComputeRange(From, HowMany), Poco::Data::Keywords::into(SerialNumbers);
+			Select << ConvertParams(st), Poco::Data::Keywords::into(SerialNumbers);
+			BindDevicesWhereParams(Select, platformCopy, modifiedAfterCopy, afterCopy,
+								   !platform.empty(), hasModifiedAfter, !after.empty());
 			Select.execute();
 			return true;
 		} catch (const Poco::Exception &E) {
@@ -493,6 +529,8 @@ namespace OpenWifi {
 				Sess.commit();
 				SetCurrentConfigurationID(DeviceDetails.SerialNumber, DeviceDetails.UUID);
 				SerialNumberCache()->AddSerialNumber(DeviceDetails.SerialNumber);
+				DeviceDetails.blackListed =
+					IsBlackListed(Utils::MACToInt(DeviceDetails.SerialNumber));
 			} else {
 				poco_warning(Logger(), "Cannot create device: invalid configuration.");
 				return false;
@@ -798,6 +836,8 @@ namespace OpenWifi {
 			if (Select.rowsExtracted() == 0)
 				return false;
 			ConvertDeviceRecord(R, DeviceDetails);
+			DeviceDetails.blackListed =
+				IsBlackListed(Utils::MACToInt(DeviceDetails.SerialNumber));
 			return true;
 		} catch (const Poco::Exception &E) {
 			Logger().log(E);
@@ -893,39 +933,32 @@ namespace OpenWifi {
 	}
 
 	bool Storage::GetDevices(uint64_t From, uint64_t HowMany,
-							 std::vector<GWObjects::Device> &Devices, const std::string &orderBy, const std::string &platform,
-							 bool includeProvisioned) {
+							 std::vector<GWObjects::Device> &Devices, const std::string &orderBy,
+							 const std::string &platform, bool includeProvisioned,
+							 const std::string &after, std::optional<uint64_t> modifiedAfter) {
 		DeviceRecordList Records;
 		try {
 			Poco::Data::Session Sess = Pool_->get();
 			Poco::Data::Statement Select(Sess);
 
-			std::string st;
-			std::string whereClause = "";
-			if(platform.empty()) {
+			std::string platformCopy = platform;
+			std::string afterCopy = after;
+			uint64_t modifiedAfterCopy = modifiedAfter.value_or(0);
+			const bool hasModifiedAfter = modifiedAfter.has_value() && *modifiedAfter > 0;
+			const std::string whereClause =
+				BuildDevicesWhereClause(platform, includeProvisioned, after, modifiedAfter);
+			const std::string orderClause =
+				orderBy.empty() ? " ORDER BY SerialNumber ASC " : orderBy;
+			const std::string rangeClause =
+				after.empty() ? ComputeRange(From, HowMany)
+							  : " LIMIT " + std::to_string(HowMany) + " ";
 
-				if (includeProvisioned == false) {
-					whereClause = fmt::format("WHERE entity='' and venue=''");
-				}
-
-			} else {
-
-				if (includeProvisioned == false) {
-					whereClause = fmt::format("WHERE DeviceType='{}' and entity='' and venue=''",platform);
-				} else {
-					whereClause = fmt::format("WHERE DeviceType='{}'", platform);
-				}
-
-			}
-
-			st =
-				fmt::format("SELECT {} FROM Devices {} {} {}", DB_DeviceSelectFields, whereClause,
-							orderBy.empty() ? " ORDER BY SerialNumber ASC " : orderBy,
-							ComputeRange(From, HowMany));
-
-			//Logger().information(fmt::format(" GetDevices st is {} ", st));
+			std::string st = fmt::format("SELECT {} FROM Devices {} {} {}", DB_DeviceSelectFields,
+										 whereClause, orderClause, rangeClause);
 
 			Select << ConvertParams(st), Poco::Data::Keywords::into(Records);
+			BindDevicesWhereParams(Select, platformCopy, modifiedAfterCopy, afterCopy,
+								   !platform.empty(), hasModifiedAfter, !after.empty());
 			Select.execute();
 
 			for (auto &i : Records) {
@@ -933,6 +966,7 @@ namespace OpenWifi {
 				ConvertDeviceRecord(i, D);
 				Devices.push_back(D);
 			}
+			PopulateBlackListed(Devices);
 			return true;
 		} catch (const Poco::Exception &E) {
 			Logger().log(E);
