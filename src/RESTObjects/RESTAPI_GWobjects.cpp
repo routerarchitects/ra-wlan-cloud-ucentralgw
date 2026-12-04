@@ -17,8 +17,6 @@
 #include "Daemon.h"
 #ifdef TIP_GATEWAY_SERVICE
 #include "AP_ServerProvider.h"
-#include "StorageService.h"
-#include "CapabilitiesCache.h"
 #include "RADIUSSessionTracker.h"
 #endif
 
@@ -34,10 +32,8 @@ namespace OpenWifi::GWObjects {
 
 	void Device::to_json(Poco::JSON::Object &Obj) const {
 		field_to_json(Obj, "serialNumber", SerialNumber);
-#ifdef TIP_GATEWAY_SERVICE
-		field_to_json(Obj, "deviceType", StorageService()->GetPlatform(SerialNumber));
-		field_to_json(Obj, "blackListed", StorageService()->IsBlackListed(Utils::MACToInt(SerialNumber)));
-#endif
+		field_to_json(Obj, "deviceType", DeviceType);
+		field_to_json(Obj, "blackListed", blackListed);
 		field_to_json(Obj, "macAddress", MACAddress);
 		field_to_json(Obj, "manufacturer", Manufacturer);
 		field_to_json(Obj, "UUID", UUID);

@@ -253,4 +253,12 @@ namespace OpenWifi {
 		auto DeviceHint = BlackListDevices.find(SerialNumber);
 		return DeviceHint != end(BlackListDevices);
 	}
+
+	void Storage::PopulateBlackListed(std::vector<GWObjects::Device> &Devices) {
+		std::lock_guard G(BlackListMutex);
+		for (auto &D : Devices) {
+			D.blackListed =
+				BlackListDevices.find(Utils::MACToInt(D.SerialNumber)) != end(BlackListDevices);
+		}
+	}
 } // namespace OpenWifi
