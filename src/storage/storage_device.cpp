@@ -65,40 +65,44 @@ namespace OpenWifi {
 												   "ipAddress "
 	};
 
-	const static std::string DB_DeviceUpdateFields{"SerialNumber=?,"
-												   "DeviceType=?, "
-												   "MACAddress=?, "
-												   "Manufacturer=?, "
-												   "Configuration=?, "
-												   "Notes=?, "
-												   "Owner=?, "
-												   "Location=?, "
-												   "Firmware=?,"
-												   "Compatible=?,"
-												   "FWUpdatePolicy=?,"
-												   "UUID=?,      "
-												   "CreationTimestamp=?,   "
-												   "LastConfigurationChange=?, "
-												   "LastConfigurationDownload=?, "
-												   "LastFWUpdate=?, "
-												   "Venue=?,"
-												   "DevicePassword=?, "
-												   "subscriber=?, "
-												   "entity=?, "
-												   "modified=?, "
-												   "locale=?, "
-												   "restrictedDevice=?, "
-												   "pendingConfiguration=?, "
-												   "pendingConfigurationCmd=?, "
-												   "restrictionDetails=?, "
-												   "pendingUUID=?, "
-												   "simulated=?,"
-												   "lastRecordedContact=?, "
-												   "certificateExpiryDate=?,"
-												   "connectReason=?, "
-												   "groupId=?, "
-												   "ipAddress=? "
-	};
+	static constexpr auto DeviceUpdateSQL =
+		"UPDATE Devices SET SerialNumber=?,"
+		"DeviceType=?, "
+		"MACAddress=?, "
+		"Manufacturer=?, "
+		"Configuration=?, "
+		"Notes=?, "
+		"Owner=?, "
+		"Location=?, "
+		"Firmware=?,"
+		"Compatible=?,"
+		"FWUpdatePolicy=?,"
+		"UUID=?,      "
+		"CreationTimestamp=?,   "
+		"LastConfigurationChange=?, "
+		"LastConfigurationDownload={0}(COALESCE(LastConfigurationDownload,0),?), "
+		"LastFWUpdate=?, "
+		"Venue=?,"
+		"DevicePassword=?, "
+		"subscriber=?, "
+		"entity=?, "
+		"modified={0}(COALESCE(modified,0),?), "
+		"locale=?, "
+		"restrictedDevice=?, "
+		"pendingConfiguration=?, "
+		"pendingConfigurationCmd=?, "
+		"restrictionDetails=?, "
+		"pendingUUID=?, "
+		"simulated=?,"
+		"lastRecordedContact={0}(COALESCE(lastRecordedContact,0),?), "
+		"certificateExpiryDate=?,"
+		"connectReason=?, "
+		"groupId=?, "
+		"ipAddress=? WHERE SerialNumber=?";
+
+	static const char *SqlMaxFunction(DBType dbType) {
+		return dbType == sqlite ? "MAX" : "GREATEST";
+	}
 
 	const static std::string DB_DeviceInsertValues{
 		" VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "};
@@ -311,8 +315,7 @@ namespace OpenWifi {
 
 				DeviceRecordTuple R;
 				ConvertDeviceRecord(D, R);
-				std::string St2{"UPDATE Devices SET " + DB_DeviceUpdateFields +
-								" WHERE SerialNumber=?"};
+				const auto St2 = fmt::format(DeviceUpdateSQL, SqlMaxFunction(dbType_));
 				Update << ConvertParams(St2), Poco::Data::Keywords::use(R),
 					Poco::Data::Keywords::use(SerialNumber);
 				Update.execute();
@@ -336,7 +339,7 @@ namespace OpenWifi {
 				return false;
 			D.pendingConfiguration.clear();
 			D.pendingUUID = 0;
-			D.LastConfigurationChange = Utils::Now();
+			D.modified = D.LastConfigurationChange = Utils::Now();
 
 			SetCurrentConfigurationID(Utils::SerialNumberToInt(SerialNumber), D.UUID);
 
@@ -346,8 +349,7 @@ namespace OpenWifi {
 
 			DeviceRecordTuple R;
 			ConvertDeviceRecord(D, R);
-			std::string St2{"UPDATE Devices SET " + DB_DeviceUpdateFields +
-							" WHERE SerialNumber=?"};
+			const auto St2 = fmt::format(DeviceUpdateSQL, SqlMaxFunction(dbType_));
 			Update << ConvertParams(St2), Poco::Data::Keywords::use(R),
 				Poco::Data::Keywords::use(SerialNumber);
 			Update.execute();
@@ -393,7 +395,7 @@ namespace OpenWifi {
 				}
 			}
 
-			D.LastConfigurationChange = Utils::Now();
+			D.modified = D.LastConfigurationChange = Utils::Now();
 			SetCurrentConfigurationID(Utils::SerialNumberToInt(SerialNumber), D.UUID);
 
 			Session.begin();
@@ -401,8 +403,7 @@ namespace OpenWifi {
 
 			DeviceRecordTuple R;
 			ConvertDeviceRecord(D, R);
-			std::string St2{"UPDATE Devices SET " + DB_DeviceUpdateFields +
-							" WHERE SerialNumber=?"};
+			const auto St2 = fmt::format(DeviceUpdateSQL, SqlMaxFunction(dbType_));
 			Update << ConvertParams(St2), Poco::Data::Keywords::use(R),
 				Poco::Data::Keywords::use(SerialNumber);
 			Update.execute();
@@ -443,11 +444,11 @@ namespace OpenWifi {
 				Sess.begin();
 				Poco::Data::Statement Update(Sess);
 				D.pendingConfiguration = Cfg.get();
+				D.modified = Utils::Now();
 
 				DeviceRecordTuple R;
 				ConvertDeviceRecord(D, R);
-				std::string St2{"UPDATE Devices SET " + DB_DeviceUpdateFields +
-								" WHERE SerialNumber=?"};
+				const auto St2 = fmt::format(DeviceUpdateSQL, SqlMaxFunction(dbType_));
 				Update << ConvertParams(St2), Poco::Data::Keywords::use(R),
 					Poco::Data::Keywords::use(SerialNumber);
 				Update.execute();
@@ -459,6 +460,23 @@ namespace OpenWifi {
 				return true;
 			}
 			return false;
+		} catch (const Poco::Exception &E) {
+			Logger().log(E);
+		}
+		return false;
+	}
+
+	bool Storage::MarkDeviceModified(Poco::Data::Session &Session, const std::string &SerialNumber) {
+		try {
+			auto now = Utils::Now();
+			auto serial = SerialNumber;
+			Poco::Data::Statement Update(Session);
+			Update << ConvertParams("UPDATE Devices SET modified=? WHERE SerialNumber=? "
+									"AND (modified IS NULL OR modified<?)"),
+				Poco::Data::Keywords::use(now), Poco::Data::Keywords::use(serial),
+				Poco::Data::Keywords::use(now);
+			Update.execute();
+			return true;
 		} catch (const Poco::Exception &E) {
 			Logger().log(E);
 		}
@@ -477,14 +495,21 @@ namespace OpenWifi {
 
 	bool Storage::SetDeviceLastRecordedContact(Poco::Data::Session &Session, std::string &SerialNumber, std::uint64_t lastRecordedContact) {
 		try {
-			Session.begin();
-			Poco::Data::Statement 	Update(Session);
-			std::string St{"UPDATE Devices SET lastRecordedContact=?  WHERE SerialNumber=?"};
-
-			Update << ConvertParams(St), Poco::Data::Keywords::use(lastRecordedContact),
-				Poco::Data::Keywords::use(SerialNumber);
+			auto now = Utils::Now();
+			Poco::Data::Statement Update(Session);
+			// A replacement connection can close before its predecessor. Keep the latest contact.
+			const std::string sql{
+				"UPDATE Devices SET "
+				"lastRecordedContact=CASE WHEN COALESCE(lastRecordedContact,0)<? THEN ? "
+				"ELSE lastRecordedContact END, "
+				"modified=CASE WHEN COALESCE(modified,0)<? THEN ? ELSE modified END "
+				"WHERE SerialNumber=? "
+				"AND (COALESCE(lastRecordedContact,0)<? OR COALESCE(modified,0)<?)"};
+			Update << ConvertParams(sql), Poco::Data::Keywords::use(lastRecordedContact),
+				Poco::Data::Keywords::use(lastRecordedContact), Poco::Data::Keywords::use(now),
+				Poco::Data::Keywords::use(now), Poco::Data::Keywords::use(SerialNumber),
+				Poco::Data::Keywords::use(lastRecordedContact), Poco::Data::Keywords::use(now);
 			Update.execute();
-			Session.commit();
 			return true;
 		} catch (const Poco::Exception &E) {
 			Logger().log(E);
@@ -708,10 +733,12 @@ namespace OpenWifi {
 			Sess.Session().begin();
 
 			Poco::Data::Statement Update(Sess.Session());
-			std::string St{"UPDATE Devices SET DevicePassword=?  WHERE SerialNumber=?"};
-
-			Update << ConvertParams(St), Poco::Data::Keywords::use(Password),
-				Poco::Data::Keywords::use(SerialNumber);
+			auto now = Utils::Now();
+			const auto sql = fmt::format(
+				"UPDATE Devices SET DevicePassword=?, modified={}(COALESCE(modified,0),?) "
+				"WHERE SerialNumber=?", SqlMaxFunction(dbType_));
+			Update << ConvertParams(sql), Poco::Data::Keywords::use(Password),
+				Poco::Data::Keywords::use(now), Poco::Data::Keywords::use(SerialNumber);
 			Update.execute();
 			Sess.Session().commit();
 			return true;
@@ -918,8 +945,7 @@ namespace OpenWifi {
 			NewDeviceDetails.modified = Utils::Now();
 			ConvertDeviceRecord(NewDeviceDetails, R);
 			// NewDeviceDetails.LastConfigurationChange = Utils::Now();
-			std::string St2{"UPDATE Devices SET " + DB_DeviceUpdateFields +
-							" WHERE SerialNumber=?"};
+			const auto St2 = fmt::format(DeviceUpdateSQL, SqlMaxFunction(dbType_));
 			Update << ConvertParams(St2), Poco::Data::Keywords::use(R),
 				Poco::Data::Keywords::use(NewDeviceDetails.SerialNumber);
 			Update.execute();
@@ -981,7 +1007,6 @@ namespace OpenWifi {
 		try {
 			Poco::Data::Session Sess = Pool_->get();
 			Poco::Data::Statement Select(Sess);
-			uint64_t Now = time(nullptr);
 
 			std::string St{
 				"SELECT SerialNumber, UUID, Configuration FROM Devices WHERE SerialNumber=?"};
@@ -998,10 +1023,15 @@ namespace OpenWifi {
 
 			//  Let's update the last downloaded time
 			Poco::Data::Statement Update(Sess);
-			std::string St2{"UPDATE Devices SET LastConfigurationDownload=?  WHERE SerialNumber=?"};
-
-			Update << ConvertParams(St2), Poco::Data::Keywords::use(Now),
-				Poco::Data::Keywords::use(SerialNumber);
+			auto Now = Utils::Now();
+			const auto sql = fmt::format(
+				"UPDATE Devices SET LastConfigurationDownload=?, modified={}(COALESCE(modified,0),?) "
+				"WHERE SerialNumber=? "
+				"AND (LastConfigurationDownload IS NULL OR LastConfigurationDownload<?)",
+				SqlMaxFunction(dbType_));
+			Update << ConvertParams(sql), Poco::Data::Keywords::use(Now),
+				Poco::Data::Keywords::use(Now), Poco::Data::Keywords::use(SerialNumber),
+				Poco::Data::Keywords::use(Now);
 			Update.execute();
 
 			return true;

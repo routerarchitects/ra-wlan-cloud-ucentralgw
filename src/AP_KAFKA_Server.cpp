@@ -135,6 +135,10 @@ namespace OpenWifi {
 			KafkaConn->setEssentials(DeviceInfo.ipAddress, serial, DeviceInfo.infraGroupId);
 			KafkaConn->setRecreation(DeviceInfo);
 			StartSession(sessionId, KafkaConn->SerialNumberInt_);
+			{
+				std::lock_guard lock(Session->Mutex());
+				StorageService()->MarkDeviceModified(Session->Session(), serial);
+			}
 
 			poco_information(Logger(),
 							 fmt::format("Kafka msg: recreated connection for {} session={},infraGroupId:{}", serial, sessionId,DeviceInfo.infraGroupId));

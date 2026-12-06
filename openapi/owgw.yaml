@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+# Copyright (c) 2025 Infernet Systems Pvt Ltd
+# Portions copyright (c) Telecom Infra Project (TIP), BSD-3-Clause
 openapi: 3.0.1
 info:
   title: uCentral gateway API
@@ -1683,7 +1686,11 @@ paths:
       tags:
         - Devices
       summary: Returns a list of devices.
-      description: Get a list of devices.
+      description: >
+        Cursor and delta requests use ascending serial-number order. A non-empty
+        after or any modifiedAfter value returns HTTP 400 when combined with a
+        non-empty select, health=true, connectionStatistics=true, orderSpec=true,
+        or any other sort order.
       operationId: getDeviceList
       parameters:
         - in: query
@@ -1700,6 +1707,14 @@ paths:
             Return devices modified at or after this Unix timestamp in seconds.
             Omit or set to zero for a full list. Pass the same value on subsequent
             pages, using the preceding page's last serial number as after.
+            Changes include persisted device details and blacklist membership.
+            A connection or disconnection also makes the device eligible for
+            the delta. Use deviceWithStatus for current connection state.
+            lastRecordedContact reflects persisted contact at disconnection.
+            Live telemetry is sampled on read. Deleted devices are absent
+            from results. Writes can become visible after their timestamp, so
+            polling clients can replay a recent interval when advancing their
+            watermark.
           schema:
             type: integer
             format: int64
@@ -1798,10 +1813,14 @@ paths:
               - switch
           required: false
         - in: query
-          description: only devices which are not provisioned
+          description: >
+            Set to false to return or count only devices whose entity and venue
+            are both empty. Applies to device lists, serial-number lists and
+            counts, including offset and cursor requests.
           name: includeProvisioned
           schema:
             type: boolean
+            default: true
       responses:
         200:
           description: List devices
@@ -1814,6 +1833,8 @@ paths:
                   - $ref: '#/components/schemas/SerialNumberList'
                   - $ref: '#/components/schemas/DeviceCount'
                   - $ref: '#/components/schemas/DeviceConnectionStatistics'
+        400:
+          $ref: '#/components/responses/BadRequest'
         403:
           $ref: '#/components/responses/Unauthorized'
         404:

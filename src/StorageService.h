@@ -1,3 +1,8 @@
+/*
+ * SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+ * Copyright (c) 2025 Infernet Systems Pvt Ltd
+ * Portions copyright (c) Telecom Infra Project (TIP), BSD-3-Clause
+ */
 //
 //	License type: BSD 3-Clause License
 //	License copy: https://github.com/Telecominfraproject/wlan-cloud-ucentralgw/blob/master/LICENSE
@@ -289,6 +294,7 @@ namespace OpenWifi {
 		bool RemoveCommandListRecordsOlderThan(uint64_t Date);
 		bool RemoveUploadedFilesRecordsOlderThan(uint64_t Date);
 
+		bool MarkDeviceModified(Poco::Data::Session &Session, const std::string &SerialNumber);
 		bool SetDeviceLastRecordedContact(LockedDbSession &Session, std::string &SerialNumber,
 										  std::uint64_t lastRecordedContact);
 		bool SetDeviceLastRecordedContact(std::string &SerialNumber,

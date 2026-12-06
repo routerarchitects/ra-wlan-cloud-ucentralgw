@@ -22,6 +22,7 @@
 #include "Poco/JSON/Object.h"
 #include "Poco/JSON/Parser.h"
 #include "Poco/Logger.h"
+#include "Poco/TemporaryFile.h"
 #include "Poco/Net/HTTPServerParams.h"
 #include "Poco/Net/HTTPServerRequest.h"
 #include "Poco/Net/HTTPServerResponse.h"
@@ -29,6 +30,7 @@
 #include "Poco/Tuple.h"
 #include "Poco/Util/Application.h"
 
+#include "AP_Connection.h"
 #include "AP_ServerProvider.h"
 #include "CentralConfig.h"
 #include "Daemon.h"
@@ -163,6 +165,12 @@ namespace OpenWifi {
 		}
 	} // namespace StateUtils
 
+	AP_Connection::AP_Connection(Poco::Logger &logger, std::shared_ptr<LockedDbSession> session,
+								 uint64_t connectionID)
+		: Logger_(logger), DbSession_(std::move(session)) {
+		State_.sessionId = connectionID;
+	}
+
 	AP_Server::AP_Server(const std::string &Name, const std::string &ShortName,
 						 const std::string &SubSystem)
 		: SubSystemServer(Name, ShortName, SubSystem) {}
@@ -172,7 +180,13 @@ namespace OpenWifi {
 		return true;
 	}
 	bool AP_Server::GetStatistics(uint64_t, std::string &) const { return false; }
-	bool AP_Server::GetState(uint64_t, GWObjects::ConnectionState &) const { return false; }
+	namespace {
+		AP_Connection *testConnection = nullptr;
+	}
+
+	bool AP_Server::GetState(uint64_t, GWObjects::ConnectionState &state) const {
+		return testConnection && testConnection->GetState(state);
+	}
 	bool AP_Server::GetHealthcheck(uint64_t, GWObjects::HealthCheck &) const { return false; }
 
 	namespace {
@@ -202,7 +216,7 @@ using namespace OpenWifi;
 
 namespace {
 
-	void Check(bool condition, const char *message) {
+	void Check(bool condition, const std::string &message) {
 		if (!condition) {
 			std::cerr << "TEST FAILURE: " << message << '\n';
 			std::exit(EXIT_FAILURE);
@@ -463,6 +477,42 @@ namespace {
 			  "to_json_with_status must include connection status fields");
 	}
 
+	void TestClosingConnectionKeepsStoredStatusFields() {
+		class TestConnection : public AP_Connection {
+		  public:
+			TestConnection() : AP_Connection(Poco::Logger::root(), nullptr, 1) {
+				State_.Connected = true;
+				State_.Firmware = "live-firmware";
+			}
+			void Start() override {}
+			void EndConnection() override { Dead_ = true; }
+			bool ValidatedDevice() override { return true; }
+			void ProcessIncomingFrame() override {}
+			bool Send(const std::string &, std::chrono::milliseconds) override { return true; }
+		};
+
+		TestConnection connection;
+		testConnection = &connection;
+		GWObjects::Device dev;
+		dev.SerialNumber = "aabbccddeeff";
+		dev.Firmware = "stored-firmware";
+		dev.locale = "US";
+		Poco::JSON::Object live;
+		dev.to_json_with_status(live);
+		connection.EndConnection();
+		Poco::JSON::Object closed;
+		dev.to_json_with_status(closed);
+		testConnection = nullptr;
+
+		Check(live.getValue<bool>("connected") &&
+				  live.getValue<std::string>("firmware") == "live-firmware",
+			  "a live session must supply its current firmware");
+		Check(!closed.getValue<bool>("connected") &&
+				  closed.getValue<std::string>("firmware") == "stored-firmware" &&
+				  closed.getValue<std::string>("locale") == "US",
+			  "a dead session still in the registry must use stored firmware and locale");
+	}
+
 	void TestModifiedAfterPagination() {
 		ResetDeviceTables();
 		InsertDeviceRow("000000000001", "ap", 199);
@@ -484,23 +534,170 @@ namespace {
 				  std::vector<std::string>{"000000000004"},
 			  "delta cursor must exclude previously seen and legacy unmodified devices");
 
-		auto count = SendDevicesGet("/api/v1/devices?countOnly=true&includeProvisioned=false");
+		auto count = SendDevicesGet("/api/v1/devices?countOnly=true");
 		Check(count.status == Poco::Net::HTTPResponse::HTTP_OK, "legacy count must return 200");
 		Check(count.body->getValue<uint64_t>("count") == 5, "legacy count includes all devices");
+
+		for (const std::string query : {"", "&after=000000000001", "&modifiedAfter=200",
+									   "&modifiedAfter=200&after=000000000002"}) {
+			auto filteredCount = SendDevicesGet(
+				"/api/v1/devices?countOnly=true&includeProvisioned=false" + query);
+			auto filteredList = SendDevicesGet("/api/v1/devices?includeProvisioned=false" + query);
+			auto filteredSerials = SendDevicesGet(
+				"/api/v1/devices?serialOnly=true&includeProvisioned=false" + query);
+			auto size = filteredList.body->getArray("devices")->size();
+			Check(filteredCount.body->getValue<uint64_t>("count") == size &&
+					  filteredSerials.body->getArray("serialNumbers")->size() == size,
+				  "count, device list and serial list must filter provisioned devices identically");
+		}
 
 		auto oversized = SendDevicesGet("/api/v1/devices?modifiedAfter=9223372036854775808");
 		Check(oversized.status == Poco::Net::HTTPResponse::HTTP_BAD_REQUEST,
 			  "modifiedAfter outside the signed database range must return 400");
 	}
 
+	void TestIncompatiblePaginationModes() {
+		for (const std::string mode : {"select=000000000001", "health=true",
+									  "connectionStatistics=true", "orderSpec=true"}) {
+			const std::string uri = "/api/v1/devices?" + mode;
+			Check(SendDevicesGet(uri).status == Poco::Net::HTTPResponse::HTTP_OK,
+				  "standalone mode must keep working: " + mode);
+			for (const std::string cursor : {"&after=000000000001", "&modifiedAfter=0",
+											 "&modifiedAfter=200"}) {
+				Check(SendDevicesGet(uri + cursor).status ==
+						  Poco::Net::HTTPResponse::HTTP_BAD_REQUEST,
+					  "incompatible pagination mode must return 400: " + mode + cursor);
+			}
+		}
+	}
+
+	void TestContactUpdatesAppearInDelta() {
+		ResetDeviceTables();
+		std::string serial = "000000000001";
+		InsertDeviceRow(serial, "ap", 0, "", "", true);
+		const auto watermark = std::time(nullptr);
+		const auto uri = "/api/v1/devices?deviceWithStatus=true&modifiedAfter=" +
+						 std::to_string(watermark);
+
+		Check(StorageService()->SetDeviceLastRecordedContact(serial, 123),
+			  "last recorded contact update must succeed");
+		Check(StorageService()->SetDeviceLastRecordedContact(serial, 122),
+			  "a late contact from an older session must be accepted");
+		auto devices = SendDevicesGet(uri).body->getArray("devicesWithStatus");
+		Check(devices->size() == 1, "a disconnect must appear in the delta");
+		const auto device = devices->getObject(0);
+		Check(device->getValue<uint64_t>("lastRecordedContact") == 123,
+			  "a late disconnect must leave the latest recorded contact intact");
+
+		GWObjects::Device stale;
+		Check(StorageService()->GetDevice(serial, stale), "metadata snapshot must load");
+		Check(StorageService()->SetDeviceLastRecordedContact(serial, 124),
+			  "a newer disconnect must record its contact");
+		stale.Owner = "new owner";
+		Check(StorageService()->UpdateDevice(stale), "metadata update must succeed");
+		const auto updated = SendDevicesGet(uri).body->getArray("devicesWithStatus")->getObject(0);
+		Check(updated->getValue<uint64_t>("lastRecordedContact") == 124 &&
+				  updated->getValue<std::string>("owner") == "new owner",
+			  "a metadata update must preserve contact recorded after it read the device");
+
+		auto session = StorageService()->Pool().get();
+		session << "UPDATE Devices SET modified=4102444800", Poco::Data::Keywords::now;
+		Check(StorageService()->SetDeviceLastRecordedContact(session, serial, 124),
+			  "a repeated contact must succeed");
+		int changedRows = -1;
+		session << "SELECT changes()", Poco::Data::Keywords::into(changedRows),
+			Poco::Data::Keywords::now;
+		Check(changedRows == 0, "already-recorded contact and watermark must not rewrite the row");
+	}
+
+	void TestDeviceMutationsAppearInDelta() {
+		ResetDeviceTables();
+		std::string serial = "000000000001";
+		InsertDeviceRow(serial, "ap", 100);
+		const auto uri = "/api/v1/devices?modifiedAfter=" + std::to_string(std::time(nullptr));
+		auto session = StorageService()->Pool().get();
+		auto resetModified = [&] {
+			session << "UPDATE Devices SET modified=100", Poco::Data::Keywords::now;
+		};
+
+		Check(StorageService()->MarkDeviceModified(session, serial),
+			  "a connection without changed device details must update the watermark");
+		Check(SendDevicesGet(uri).body->getArray("devices")->size() == 1,
+			  "a connected device must appear in the delta");
+
+		resetModified();
+		GWObjects::BlackListedDevice entry{};
+		entry.serialNumber = serial;
+		entry.reason = "test";
+		Check(StorageService()->AddBlackListDevice(entry), "blacklist add must succeed");
+		auto devices = SendDevicesGet(uri).body->getArray("devices");
+		Check(devices->size() == 1 && devices->getObject(0)->getValue<bool>("blackListed"),
+			  "new blacklist membership must appear in the delta");
+
+		resetModified();
+		Check(StorageService()->DeleteBlackListDevice(serial), "blacklist removal must succeed");
+		devices = SendDevicesGet(uri).body->getArray("devices");
+		Check(devices->size() == 1 && !devices->getObject(0)->getValue<bool>("blackListed"),
+			  "removed blacklist membership must appear in the delta");
+
+		resetModified();
+		std::string config;
+		uint64_t uuid = 0;
+		Check(StorageService()->ExistingConfiguration(serial, 0, config, uuid),
+			  "configuration download must succeed");
+		Check(SendDevicesGet(uri).body->getArray("devices")->size() == 1,
+			  "configuration download must appear in the delta");
+
+		const uint64_t newerWatermark = 4102444800;
+		session << "UPDATE Devices SET modified=4102444800, LastConfigurationDownload=1",
+			Poco::Data::Keywords::now;
+		Check(StorageService()->ExistingConfiguration(serial, 0, config, uuid),
+			  "a download must succeed after a newer inventory mutation");
+		const auto newerDelta =
+			SendDevicesGet("/api/v1/devices?modifiedAfter=" + std::to_string(newerWatermark));
+		Check(newerDelta.body->getArray("devices")->size() == 1,
+			  "configuration download must preserve the newer watermark");
+
+		resetModified();
+		Check(StorageService()->SetPendingDeviceConfiguration(serial, config, uuid),
+			  "pending configuration must be saved");
+		Check(SendDevicesGet(uri).body->getArray("devices")->size() == 1,
+			  "pending configuration must appear in the delta");
+
+		resetModified();
+		Check(StorageService()->CompleteDeviceConfigurationChange(serial),
+			  "configuration change must complete");
+		Check(SendDevicesGet(uri).body->getArray("devices")->size() == 1,
+			  "completed configuration must appear in the delta");
+
+		resetModified();
+		Check(StorageService()->RollbackDeviceConfigurationChange(serial),
+			  "configuration rollback must succeed");
+		Check(SendDevicesGet(uri).body->getArray("devices")->size() == 1,
+			  "configuration rollback must appear in the delta");
+
+		resetModified();
+		LockedDbSession deviceSession;
+		std::string password = "test-password";
+		Check(StorageService()->SetDevicePassword(deviceSession, serial, password),
+			  "password update must succeed");
+		Check(SendDevicesGet(uri).body->getArray("devices")->size() == 1,
+			  "password update must appear in the delta");
+		password = "Test-password";
+		Check(StorageService()->SetDevicePassword(deviceSession, serial, password),
+			  "case-only password change must succeed");
+		GWObjects::Device updated;
+		Check(StorageService()->GetDevice(serial, updated) && updated.DevicePassword == password,
+			  "password updates must preserve the provided case");
+	}
+
 } // namespace
 
 int main() {
 	TestDeviceToJsonDoesNotQueryStorage();
+	TestClosingConnectionKeepsStoredStatusFields();
 
-	g_test_data_dir = "/tmp/owgw_devices_delta_test_" +
-					  std::to_string(static_cast<unsigned long long>(std::time(nullptr)));
-	std::filesystem::remove_all(g_test_data_dir);
+	g_test_data_dir = Poco::TemporaryFile::tempName();
 	std::filesystem::create_directories(g_test_data_dir);
 	{
 		std::ofstream reg(g_test_data_dir + "/registry.json");
@@ -515,6 +712,9 @@ int main() {
 	TestCompositeModifiedSerialIndex();
 	TestAfterKeysetPaginationAndBlacklist();
 	TestModifiedAfterPagination();
+	TestIncompatiblePaginationModes();
+	TestContactUpdatesAppearInDelta();
+	TestDeviceMutationsAppearInDelta();
 
 	StorageService()->Stop();
 	std::filesystem::remove_all(g_test_data_dir);

@@ -65,32 +65,6 @@ namespace OpenWifi {
 
 	void RESTAPI_devices_handler::DoGet() {
 
-		if (GetBoolParameter("connectionStatistics")) {
-			GWObjects::DeviceConnectionStatistics DCS;
-			Poco::JSON::Object Answer;
-
-			GetAPServer()->AverageDeviceStatistics(DCS.connectedDevices, DCS.averageConnectionTime,
-													DCS.connectingDevices);
-			DCS.to_json(Answer);
-			return ReturnObject(Answer);
-		}
-
-		if (GetBoolParameter("orderSpec")) {
-			Types::StringVec Fields;
-			Storage::GetDeviceDbFieldList(Fields);
-			std::sort(Fields.begin(), Fields.end());
-			Poco::JSON::Object Answer;
-			RESTAPI_utils::field_to_json(Answer, "list", Fields);
-			return ReturnObject(Answer);
-		}
-
-		std::string OrderBy{" ORDER BY serialNumber ASC "}, Arg;
-		if (HasParameter("orderBy", Arg)) {
-			if (!PrepareOrderBy(Arg, OrderBy)) {
-				return BadRequest(RESTAPI::Errors::InvalidLOrderBy);
-			}
-		}
-
 		std::string after;
 		if (HasParameter("after", after) && !after.empty()) {
 			if (!Utils::ValidSerialNumber(after)) {
@@ -112,7 +86,41 @@ namespace OpenWifi {
 			modifiedAfter = watermark;
 		}
 		const bool inventoryPage = !after.empty() || modifiedAfter.has_value();
-		if (inventoryPage && Poco::icompare(Poco::trim(OrderBy), "ORDER BY serialNumber ASC") != 0) {
+		const bool connectionStatistics = GetBoolParameter("connectionStatistics");
+		const bool orderSpec = GetBoolParameter("orderSpec");
+		const bool health = GetBoolParameter("health");
+		if (inventoryPage && (!QB_.Select.empty() || health || connectionStatistics || orderSpec)) {
+			return BadRequest(RESTAPI::Errors::MissingOrInvalidParameters);
+		}
+
+		if (connectionStatistics) {
+			GWObjects::DeviceConnectionStatistics DCS;
+			Poco::JSON::Object Answer;
+
+			GetAPServer()->AverageDeviceStatistics(DCS.connectedDevices, DCS.averageConnectionTime,
+													DCS.connectingDevices);
+			DCS.to_json(Answer);
+			return ReturnObject(Answer);
+		}
+
+		if (orderSpec) {
+			Types::StringVec Fields;
+			Storage::GetDeviceDbFieldList(Fields);
+			std::sort(Fields.begin(), Fields.end());
+			Poco::JSON::Object Answer;
+			RESTAPI_utils::field_to_json(Answer, "list", Fields);
+			return ReturnObject(Answer);
+		}
+
+		std::string OrderBy{" ORDER BY serialNumber ASC "}, Arg;
+		if (HasParameter("orderBy", Arg)) {
+			if (!PrepareOrderBy(Arg, OrderBy)) {
+				return BadRequest(RESTAPI::Errors::InvalidLOrderBy);
+			}
+		}
+
+		if (inventoryPage &&
+			Poco::icompare(Poco::trim(OrderBy), "ORDER BY serialNumber ASC") != 0) {
 			return BadRequest(RESTAPI::Errors::MissingOrInvalidParameters);
 		}
 
@@ -161,8 +169,8 @@ namespace OpenWifi {
 
 		} else if (QB_.CountOnly) {
 			uint64_t Count = 0;
-			if (!StorageService()->GetDeviceCount(Count, platform, !inventoryPage || includeProvisioned,
-												  after, modifiedAfter)) {
+			if (!StorageService()->GetDeviceCount(Count, platform, includeProvisioned, after,
+												  modifiedAfter)) {
 				return InternalError(RESTAPI::Errors::InternalError);
 			}
 			return ReturnCountOnly(Count);
@@ -178,7 +186,7 @@ namespace OpenWifi {
 				Objects.add(i);
 			}
 			RetObj.set(RESTAPI::Protocol::SERIALNUMBERS, Objects);
-		} else if (GetBoolParameter("health")) {
+		} else if (health) {
 			auto lowLimit = GetParameter("lowLimit",30);
 			auto highLimit = GetParameter("highLimit",80);
 			std::vector<std::string>	SerialNumbers;

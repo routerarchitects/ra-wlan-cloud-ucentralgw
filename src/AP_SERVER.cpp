@@ -60,8 +60,7 @@ namespace OpenWifi {
 			}
 			Connection = DeviceHint->second;
 		}
-		Connection->GetState(State);
-		return true;
+		return Connection->GetState(State);
 	}
 
 	bool AP_Server::GetHealthcheck(uint64_t SerialNumber, GWObjects::HealthCheck &CheckData) const {
