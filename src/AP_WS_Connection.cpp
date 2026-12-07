@@ -51,7 +51,8 @@ namespace OpenWifi {
 		WS_->setKeepAlive(true);
 		WS_->setBlocking(false);
 		IncomingFrame_.resize(0);
-		uuid_ = MicroServiceRandom(std::numeric_limits<std::uint64_t>::max()-1);
+		uuid_ = MicroServiceRandom(std::numeric_limits<std::int64_t>::max() - 1) + 1;
+		State_.connectionUuid = uuid_;
 
 		GetAPServer()->IncrementConnectionCount();
 	}

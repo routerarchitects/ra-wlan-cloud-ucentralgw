@@ -298,6 +298,9 @@ namespace OpenWifi::GWObjects {
 		field_to_json(Obj, "locale", locale);
 		field_to_json(Obj, "started", started);
 		field_to_json(Obj, "sessionId", sessionId);
+		if (connectionUuid != 0) {
+			field_to_json(Obj, "connectionUuid", connectionUuid);
+		}
 		field_to_json(Obj, "connectionCompletionTime", connectionCompletionTime);
 		field_to_json(Obj, "totalConnectionTime", Utils::Now() - started);
 		field_to_json(Obj, "certificateExpiryDate", certificateExpiryDate);
@@ -360,6 +363,7 @@ namespace OpenWifi::GWObjects {
 			field_from_json(Obj, "locale", locale);
 			field_from_json(Obj, "started", started);
 			field_from_json(Obj, "sessionId", sessionId);
+			field_from_json(Obj, "connectionUuid", connectionUuid);
 			field_from_json(Obj, "connectionCompletionTime", connectionCompletionTime);
 			field_from_json(Obj, "totalConnectionTime", totalConnectionTime);
 			field_from_json(Obj, "certificateExpiryDate", certificateExpiryDate);

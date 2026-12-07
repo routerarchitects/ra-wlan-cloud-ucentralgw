@@ -40,6 +40,7 @@ namespace OpenWifi::GWObjects {
 		std::string locale;
 		uint64_t started = 0;
 		uint64_t sessionId = 0;
+		uint64_t connectionUuid = 0;
 		double connectionCompletionTime = 0.0;
 		std::uint64_t certificateExpiryDate = 0;
 		std::string certificateIssuerName;

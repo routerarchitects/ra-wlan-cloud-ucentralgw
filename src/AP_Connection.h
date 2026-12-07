@@ -80,6 +80,7 @@ namespace OpenWifi {
 			if (Dead_)
 				return false;
 			State = State_;
+			State.connectionUuid = uuid_;
 			return true;
 		}
 
