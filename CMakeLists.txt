@@ -247,3 +247,36 @@ if(NOT SMALL_BUILD)
         target_link_libraries(owgw PUBLIC PocoJSON)
     endif()
 endif()
+
+if(NOT SMALL_BUILD)
+    enable_testing()
+
+    add_executable(devices_delta_test
+            tests/devices_delta_test.cpp
+            src/RESTObjects/RESTAPI_GWobjects.cpp
+            src/RESTObjects/RESTAPI_SecurityObjects.cpp
+            src/RESTAPI/RESTAPI_devices_handler.cpp
+            src/StorageService.cpp
+            src/storage/storage_device.cpp
+            src/storage/storage_tables.cpp
+            src/storage/storage_blacklist.cpp
+            src/storage/storage_scripts.cpp
+            src/framework/utils.cpp
+            src/framework/SubSystemServer.cpp
+    )
+    target_link_libraries(devices_delta_test PRIVATE
+            ${Poco_LIBRARIES}
+            ${ZLIB_LIBRARIES}
+            ${MySQL_LIBRARIES}
+            CppKafka::cppkafka
+            fmt::fmt
+            resolv
+            OpenSSL::Crypto
+            OpenSSL::SSL
+    )
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(devices_delta_test PRIVATE PocoJSON)
+    endif()
+
+    add_test(NAME devices_delta_test COMMAND devices_delta_test)
+endif()

@@ -1,3 +1,8 @@
+/*
+ * SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+ * Copyright (c) 2025 Infernet Systems Pvt Ltd
+ * Portions copyright (c) Telecom Infra Project (TIP), BSD-3-Clause
+ */
 //
 //	License type: BSD 3-Clause License
 //	License copy: https://github.com/Telecominfraproject/wlan-cloud-ucentralgw/blob/master/LICENSE
@@ -7,6 +12,7 @@
 //
 
 #include "Poco/Data/RecordSet.h"
+#include "Poco/Data/Transaction.h"
 #include "RESTObjects/RESTAPI_GWobjects.h"
 #include "StorageService.h"
 #include "fmt/format.h"
@@ -93,7 +99,7 @@ namespace OpenWifi {
 	bool Storage::AddBlackListDevice(GWObjects::BlackListedDevice &Device) {
 		try {
 			Poco::Data::Session Sess = Pool_->get();
-			Sess.begin();
+			Poco::Data::Transaction transaction(Sess);
 			Poco::Data::Statement Insert(Sess);
 
 			std::string St{"INSERT INTO BlackList (" + DB_BlackListDeviceSelectFields + ") " +
@@ -103,8 +109,10 @@ namespace OpenWifi {
 			ConvertBlackListDeviceRecord(Device, T);
 			Insert << ConvertParams(St), Poco::Data::Keywords::use(T);
 			Insert.execute();
-			Sess.commit();
+			if (!MarkDeviceModified(Sess, T.get<0>()))
+				return false;
 			std::lock_guard G(BlackListMutex);
+			transaction.commit();
 			BlackListDevices[Utils::MACToInt(Device.serialNumber)] = DeviceDetails{
 				.reason = Device.reason, .author = Device.author, .created = Device.created};
 			return true;
@@ -131,16 +139,17 @@ namespace OpenWifi {
 	bool Storage::DeleteBlackListDevice(std::string &SerialNumber) {
 		try {
 			Poco::Data::Session Sess = Pool_->get();
-			Sess.begin();
+			Poco::Data::Transaction transaction(Sess);
 			Poco::Data::Statement Delete(Sess);
 
 			std::string St{"DELETE FROM BlackList WHERE SerialNumber=?"};
 
 			Poco::toLowerInPlace(SerialNumber);
 			Delete << ConvertParams(St), Poco::Data::Keywords::use(SerialNumber);
-			Delete.execute();
-			Sess.commit();
+			if (Delete.execute() > 0 && !MarkDeviceModified(Sess, SerialNumber))
+				return false;
 			std::lock_guard G(BlackListMutex);
+			transaction.commit();
 			BlackListDevices.erase(Utils::MACToInt(SerialNumber));
 			return true;
 		} catch (const Poco::Exception &E) {
@@ -252,5 +261,13 @@ namespace OpenWifi {
 		std::lock_guard G(BlackListMutex);
 		auto DeviceHint = BlackListDevices.find(SerialNumber);
 		return DeviceHint != end(BlackListDevices);
+	}
+
+	void Storage::PopulateBlackListed(std::vector<GWObjects::Device> &Devices) {
+		std::lock_guard G(BlackListMutex);
+		for (auto &D : Devices) {
+			D.blackListed =
+				BlackListDevices.find(Utils::MACToInt(D.SerialNumber)) != end(BlackListDevices);
+		}
 	}
 } // namespace OpenWifi

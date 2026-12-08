@@ -120,6 +120,7 @@ namespace OpenWifi {
 			} else {
 				State_.locale = "";
 			}
+			const bool wasConnected = State_.Connected;
 			GWObjects::Device DeviceInfo;
 			std::lock_guard DbSessionLock(DbSession_->Mutex());
 
@@ -156,10 +157,10 @@ namespace OpenWifi {
 					}
 					return;
 				} else {
-					StorageService()->CreateDefaultDevice( DbSession_->Session(),
-						SerialNumber_, Caps, Firmware, PeerAddress_,
-						State_.VerifiedCertificate == GWObjects::SIMULATED, InfraGroupId_,State_.Address,
-						State_.locale);
+					StorageService()->CreateDefaultDevice(
+						DbSession_->Session(), SerialNumber_, Caps, Firmware, PeerAddress_,
+						State_.VerifiedCertificate == GWObjects::SIMULATED, InfraGroupId_,
+						State_.Address, State_.locale);
 				}
 			} else if (!Daemon()->AutoProvisioning() && !DeviceExists) {
 				SendKafkaDeviceNotProvisioned(SerialNumber_, Firmware, Compatible_, CId_);
@@ -186,8 +187,7 @@ namespace OpenWifi {
 					}
 				}
 
-				if(ParamsObj->has("reason")) {
-					State_.connectReason = ParamsObj->get("reason").toString();
+				if (ParamsObj->has("reason") && DeviceInfo.connectReason != State_.connectReason) {
 					DeviceInfo.connectReason = State_.connectReason;
 					++Updated;
 				}
@@ -201,9 +201,12 @@ namespace OpenWifi {
 					++Updated;
 				}
 
-				if(DeviceInfo.DevicePassword!=DevicePassword) {
-					DeviceInfo.DevicePassword = DevicePassword.empty() ? "openwifi" : DevicePassword ;
-					++Updated;
+				if (DeviceInfo.DevicePassword != DevicePassword) {
+					const auto effectivePassword = DevicePassword.empty() ? "openwifi" : DevicePassword;
+					if (DeviceInfo.DevicePassword != effectivePassword) {
+						DeviceInfo.DevicePassword = effectivePassword;
+						++Updated;
+					}
 				}
 
 				if (DeviceInfo.lastRecordedContact==0) {
@@ -264,7 +267,6 @@ namespace OpenWifi {
 			}
 
 			State_.Compatible = Compatible_;
-			State_.Connected = true;
 			ConnectionCompletionTime_ =
 				std::chrono::high_resolution_clock::now() - ConnectionStart_;
 			State_.connectionCompletionTime = ConnectionCompletionTime_.count();
@@ -302,6 +304,11 @@ namespace OpenWifi {
 											 "Session={} ConnectionCompletion Time={}",
 											 CId_, State_.sessionId,
 											 State_.connectionCompletionTime));
+			}
+
+			State_.Connected = true;
+			if (!wasConnected) {
+				StorageService()->MarkDeviceModified(DbSession_->Session(), SerialNumber_);
 			}
 
 			GWWebSocketNotifications::SingleDevice_t Notification;

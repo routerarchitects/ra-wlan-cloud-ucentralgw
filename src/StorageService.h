@@ -1,3 +1,8 @@
+/*
+ * SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+ * Copyright (c) 2025 Infernet Systems Pvt Ltd
+ * Portions copyright (c) Telecom Infra Project (TIP), BSD-3-Clause
+ */
 //
 //	License type: BSD 3-Clause License
 //	License copy: https://github.com/Telecominfraproject/wlan-cloud-ucentralgw/blob/master/LICENSE
@@ -8,6 +13,7 @@
 
 #pragma once
 
+#include <optional>
 #include "CentralConfig.h"
 #include "Poco/Net/IPAddress.h"
 #include "RESTObjects//RESTAPI_GWobjects.h"
@@ -153,7 +159,8 @@ namespace OpenWifi {
 		bool GetDevice(const std::string &SerialNumber, GWObjects::Device &);
 		bool GetDevices(uint64_t From, uint64_t HowMany, std::vector<GWObjects::Device> &Devices,
 						const std::string &orderBy = "", const std::string &platform = "",
-						bool includeProvisioned = true);
+						bool includeProvisioned = true, const std::string &after = "",
+						std::optional<uint64_t> modifiedAfter = std::nullopt);
 		//		bool GetDevices(uint64_t From, uint64_t HowMany, const std::string & Select,
 		// std::vector<GWObjects::Device> &Devices, const std::string & orderBy="");
 		bool DeleteDevice(std::string &SerialNumber);
@@ -166,12 +173,16 @@ namespace OpenWifi {
 		bool UpdateDevice(Poco::Data::Session &Sess, GWObjects::Device &NewDeviceDetails);
 		bool DeviceExists(std::string &SerialNumber);
 		bool SetConnectInfo(std::string &SerialNumber, std::string &Firmware);
-		bool GetDeviceCount(uint64_t &Count, const std::string &platform = "");
+		bool GetDeviceCount(uint64_t &Count, const std::string &platform = "",
+							bool includeProvisioned = true, const std::string &after = "",
+							std::optional<uint64_t> modifiedAfter = std::nullopt);
 		bool GetDeviceSerialNumbers(uint64_t From, uint64_t HowMany,
 									std::vector<std::string> &SerialNumbers,
 									const std::string &orderBy = "",
 									const std::string &platform = "",
-									bool includeProvisioned = true);
+									bool includeProvisioned = true,
+									const std::string &after = "",
+									std::optional<uint64_t> modifiedAfter = std::nullopt);
 		bool GetDeviceFWUpdatePolicy(std::string &SerialNumber, std::string &Policy);
 		bool SetDevicePassword(LockedDbSession &Session, std::string &SerialNumber,
 							   std::string &Password);
@@ -268,6 +279,7 @@ namespace OpenWifi {
 		bool IsBlackListed(std::uint64_t SerialNumber, std::string &reason, std::string &author,
 						   std::uint64_t &created);
 		bool IsBlackListed(std::uint64_t SerialNumber);
+		void PopulateBlackListed(std::vector<GWObjects::Device> &Devices);
 		bool InitializeBlackListCache();
 		bool GetBlackListDevices(uint64_t Offset, uint64_t HowMany,
 								 std::vector<GWObjects::BlackListedDevice> &Devices);
@@ -282,6 +294,7 @@ namespace OpenWifi {
 		bool RemoveCommandListRecordsOlderThan(uint64_t Date);
 		bool RemoveUploadedFilesRecordsOlderThan(uint64_t Date);
 
+		bool MarkDeviceModified(Poco::Data::Session &Session, const std::string &SerialNumber);
 		bool SetDeviceLastRecordedContact(LockedDbSession &Session, std::string &SerialNumber,
 										  std::uint64_t lastRecordedContact);
 		bool SetDeviceLastRecordedContact(std::string &SerialNumber,

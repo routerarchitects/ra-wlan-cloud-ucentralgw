@@ -30,7 +30,8 @@ namespace OpenWifi {
 											 std::shared_ptr<LockedDbSession> session,
 											 uint64_t connection_id)
 		: AP_Connection(L, session, connection_id) {
-		uuid_ = MicroServiceRandom(std::numeric_limits<std::uint64_t>::max() - 1);
+		uuid_ = MicroServiceRandom(std::numeric_limits<std::int64_t>::max() - 1) + 1;
+		State_.connectionUuid = uuid_;
 		GetAPServer()->IncrementConnectionCount();
 	}
 

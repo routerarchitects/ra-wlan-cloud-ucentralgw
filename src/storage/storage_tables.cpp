@@ -98,7 +98,8 @@ namespace OpenWifi {
 						"groupId 		INT UNSIGNED,"
 						"ipAddress				VARCHAR(45)"
 						",INDEX DeviceOwner (Owner ASC),"
-						"INDEX LocationIndex (Location ASC))",
+						"INDEX LocationIndex (Location ASC),"
+						"INDEX DeviceModifiedSerial (modified ASC, SerialNumber ASC))",
 					Poco::Data::Keywords::now;
 			} else if (dbType_ == sqlite || dbType_ == pgsql) {
 				Sess << "CREATE TABLE IF NOT EXISTS Devices ("
@@ -163,11 +164,18 @@ namespace OpenWifi {
 			Script.emplace_back(dbType_ == mysql
 									? "alter table devices add column groupId INT UNSIGNED"
 									: "alter table devices add column groupId BIGINT");
+			if (dbType_ == mysql)
+				Script.emplace_back("CREATE INDEX DeviceModifiedSerial ON Devices (modified, SerialNumber)");
 			for (const auto &i : Script) {
 				try {
 					Sess << i, Poco::Data::Keywords::now;
 				} catch (...) {
 				}
+			}
+			if (dbType_ != mysql) {
+				Sess << "CREATE INDEX IF NOT EXISTS DeviceModifiedSerial "
+						"ON Devices (modified, SerialNumber)",
+					Poco::Data::Keywords::now;
 			}
 			return 0;
 

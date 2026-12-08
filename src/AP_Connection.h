@@ -73,11 +73,15 @@ namespace OpenWifi {
 			}
 		}
 
-		inline void GetState(GWObjects::ConnectionState &State) {
-			if (!Dead_) {
-				std::lock_guard G(ConnectionMutex_);
-				State = State_;
-			}
+		[[nodiscard]] bool GetState(GWObjects::ConnectionState &State) {
+			if (Dead_)
+				return false;
+			std::lock_guard G(ConnectionMutex_);
+			if (Dead_)
+				return false;
+			State = State_;
+			State.connectionUuid = uuid_;
+			return true;
 		}
 
 		inline GWObjects::DeviceRestrictions GetRestrictions() {
