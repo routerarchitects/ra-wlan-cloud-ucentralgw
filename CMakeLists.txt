@@ -248,9 +248,9 @@ if(NOT SMALL_BUILD)
     endif()
 endif()
 
-if(NOT SMALL_BUILD)
-    enable_testing()
+include(CTest)
 
+if(BUILD_TESTING AND NOT SMALL_BUILD AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/devices_delta_test.cpp")
     add_executable(devices_delta_test
             tests/devices_delta_test.cpp
             src/RESTObjects/RESTAPI_GWobjects.cpp
