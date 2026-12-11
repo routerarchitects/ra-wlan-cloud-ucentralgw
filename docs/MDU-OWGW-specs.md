@@ -1,6 +1,6 @@
 # Mango Cloud MDU — OWGW Technical Specification
 
-**Version:** 0.5  |  **Status:** Draft for engineering review (Review Findings RF-01–RF-10 resolved)  
+**Version:** 0.6  |  **Status:** Draft for engineering review (RF-01–RF-10 & GW-86-01/02/03/05 addressed)  
 **Target repository:** `routerarchitects/ra-wlan-cloud-ucentralgw`  
 **Requirements baseline:** [MDU-OWGW-Requirements.md](./MDU-OWGW-Requirements.md) (v0.1)  
 **Design baseline:** Mango Cloud MDU – Subscriber Lifecycle and Network Activation Design Specification v0.2 (27 November 2026)  
@@ -14,7 +14,7 @@ Integrate Mango Cloud MDU cleanly into OWGW (`ra-wlan-cloud-ucentralgw`) with mi
 1. **Read-only REST reconciliation** (`GET /api/v1/device/{serialNumber}/configuration-state`) over existing `Devices` and `CommandList` data (`MDU-GW-05`, `AC-GW-03`).
 2. **Extended Kafka outcome event** (`unit.configuration_change` on `device_event_queue`) across sync, async/retry, timeout, and `compress_cmd` paths (`MDU-GW-04`, `AC-GW-02`).
 
-**Out of scope:** No DB schema/migration changes, no `configurationRevision`, no changes to `uuid` allocation (`SetPendingDeviceConfiguration`), `CommandManager` retry lifecycle, `AP_LookForUpgrade`, or `POST /configure`, and no entitlement/apartment/policy ownership in OWGW (legacy OWGW behaviors preserved untouched per **Section 6**).
+**Out of scope:** No DB schema/migration changes, no `configurationRevision`, no changes to `uuid` allocation (`SetPendingDeviceConfiguration`, deferred to follow-up `GW-86-03`), `CommandManager` retry lifecycle, `AP_LookForUpgrade`, or `POST /configure`, and no entitlement/apartment/policy ownership in OWGW (legacy OWGW behaviors preserved untouched per **Section 6**).
 
 | Requirement / AC | Status | Coverage |
 | :--- | :--- | :--- |
@@ -51,9 +51,9 @@ Reviewers (human and AI) should cross-reference the sibling PRs below to verify 
 
 | ID | Assumption | Impact if violated | Owner |
 | :--- | :--- | :--- | :--- |
-| **A-01** | OLG returns `ErrorCode == 2` strictly on rejected/uncommitted configure, non-`2` (`0` or partial accept) only when committed MDU policy is active, and rejects `uuid <= lastAppliedUuid` after reboot. | Unverified locally (OLG repo external); false non-`2` acceptance or reboot overwrite corrupts MDU state. | OLG firmware (§8) |
+| **A-01** | OLG returns `ErrorCode == 2` strictly on rejected/uncommitted configure, `ErrorCode != 2` (`0` or `1` partial apply) **only** when committed MDU policy is active, and rejects `uuid <= lastAppliedUuid` after reboot. | Unverified locally (OLG repo external); false non-`2` acceptance or reboot overwrite corrupts MDU state. | OLG firmware (§8) |
 | **A-02** | MDU filters `unit.configuration_change` on `payload.status` (`SUCCESS` / `FAILED` / `TIMEDOUT`); OWLS/audit consumers check `payload.status == "SUCCESS"`. | Supersedes `unit.configuration_applied`/`failed` from `MDU-OWGW-Requirements.md` §3; misinterpretation breaks OWLS/MDU (`RF-09`). | MDU & OWLS (§8) |
-| **A-03** | MDU operates within existing OWGW legacy behavior (`L-01`–`L-06`, §6), reconciles within `CommandList` retention, deduplicates best-effort Kafka events (`RF-04`), and inspects `configuration` JSON on `superseded` (`RF-07`). | Existing `time(nullptr)` UUID allocation, 120s timeout `Devices` promotion, and `RemoveOldCommands` pruning remain untouched by design. | Architecture / MDU (§8) |
+| **A-03** | MDU operates within existing OWGW legacy behavior (`L-01`–`L-06`, §6), treats `"unknown"` conservatively via OWPROV re-deployment when `CommandList` evidence is deleted/pruned (`GW-86-01`), deduplicates best-effort Kafka events (`RF-04`), and accepts deferred `GW-86-03` follow-up risk on same-second/NTP UUID collisions. | Existing `time(nullptr)` UUID allocation, 120s timeout `Devices` promotion, and `RemoveOldCommands` pruning remain untouched by design. | Architecture / MDU (§8) |
 
 ---
 
@@ -61,8 +61,10 @@ Reviewers (human and AI) should cross-reference the sibling PRs below to verify 
 
 ### Implementation touchpoints
 - **`src/framework/ow_constants.h` / `APCommands`:** Add `configuration_state` (`"configuration-state"`).
-- **`src/storage/storage_command.cpp` & `src/StorageService.h` (`RF-06`):** Add `GetNewestConfigureCommands(SerialNumber, HowMany, Commands)` querying `WHERE SerialNumber=? AND Command='configure' ORDER BY Submitted DESC` (`LIMIT 20`), reusing existing `CommandListIndex (SerialNumber, Submitted)` with zero schema changes and zero impact on `GetNewestCommands()`.
-- **`src/RESTAPI/RESTAPI_device_commandHandler.h/.cpp` (`RF-03`):** Add `GetConfigurationState()` dispatched from `DoGet()` (mounted on `RESTAPI_ExtRouter` and `RESTAPI_IntRouter`). Enforce `if (!Internal_ && UserInfo_.userinfo.userRole != SecurityObjects::ROOT) return UnAuthorized(RESTAPI::Errors::ACCESS_DENIED);` (allows M2M `RESTAPI_IntRouter` and `ROOT` on `RESTAPI_ExtRouter`; blocks `SUBSCRIBER`, `ADMIN`, and regular user tokens). Calls `StorageService()->GetDevice(...)` (`404` if missing), `GetAPServer()->Connected(...)`, and `StorageService()->GetNewestConfigureCommands(SerialNumber_, 20, ...)`, extracting `configurationUuid` from `Cmd.Details` (`"uuid"`).
+- **`src/storage/storage_command.cpp` & `src/StorageService.h` (`RF-06`, `GW-86-05`):** Add:
+  - `GetConfigureCommandByConfigUUID(SerialNumber, ConfigUUID, Cmd)` (no `LIMIT 20`): queries `WHERE SerialNumber=? AND Command='configure' AND Details LIKE ? ORDER BY Submitted DESC` using SQL pre-filter `%"uuid":<N>%`, then parses `Cmd.Details` JSON in C++ and returns the newest record whose top-level `"uuid"` equals `ConfigUUID` (preventing substring collisions inside nested config payloads).
+  - `GetNewestConfigureCommands(SerialNumber, 1, Commands)` for the top-level `latestConfigureCommand` summary, reusing existing `CommandListIndex (SerialNumber, Submitted)` with zero schema changes and zero impact on `GetNewestCommands()`.
+- **`src/RESTAPI/RESTAPI_device_commandHandler.h/.cpp` (`RF-03`, `GW-86-01`, `GW-86-02`, `GW-86-05`):** Add `GetConfigurationState()` dispatched from `DoGet()` (mounted on `RESTAPI_ExtRouter` and `RESTAPI_IntRouter`). Enforce `if (!Internal_ && UserInfo_.userinfo.userRole != SecurityObjects::ROOT) return UnAuthorized(RESTAPI::Errors::ACCESS_DENIED);` (allows M2M `RESTAPI_IntRouter` and `ROOT` on `RESTAPI_ExtRouter`; blocks `SUBSCRIBER`, `ADMIN`, and regular user tokens). Calls `StorageService()->GetDevice(...)` (`404` if missing), `GetAPServer()->Connected(...)`, `GetNewestConfigureCommands(SerialNumber_, 1, ...)`, and (when `?uuid=<N>` is supplied) `GetConfigureCommandByConfigUUID(SerialNumber_, N, ...)`.
 
 ### Contract
 - **Query parameters:** `includeConfig` (`bool`, default `false` per `RF-03`; MDU MUST explicitly pass `?includeConfig=true` when inspecting device configuration), `uuid` (optional `uint64`).
@@ -87,13 +89,16 @@ Reviewers (human and AI) should cross-reference the sibling PRs below to verify 
     }
   }
   ```
-- **When `?uuid=<N>` is supplied:** Include `"requested": { "configurationUuid": N, "state": "<applied|pending|failed|timedout|superseded|unknown>", "commandUuid": "...", "errorCode": 0, "errorText": "" }`, evaluated in **command-first precedence** (preventing legacy 120s `Devices.UUID` promotion under `L-02` from masking `timedout`/`pending` without changing legacy `Configure()`):
-  1. Matching `configure` command has `Status` in `{"timedout", "expired"}` → `"timedout"`
-  2. Matching `configure` command has `ErrorCode == 2` or `Status == "failed"` → `"failed"`
-  3. `N == Device.pendingUUID` or matching `configure` command has `Status` in `{"pending", "executed", "executing"}` → `"pending"`
-  4. `N == Device.UUID` → `"applied"` (covers `ErrorCode == 0` and non-`2` partial apply per `RF-02`)
-  5. `Device.UUID > N` → `"superseded"` (`RF-07`; MDU must fetch `?includeConfig=true` to verify policy)
-  6. Else → `"unknown"` (always **`HTTP 200 OK`** with full device/latest-command state per `RF-08`)
+- **When `?uuid=<N>` is supplied:** Include `"requested": { "configurationUuid": N, "state": "<applied|pending|failed|timedout|unknown>", "commandUuid": "...", "errorCode": 0, "errorText": "" }`, evaluated **strictly from positive `CommandList` evidence** (never inferring `"applied"` or `"superseded"` from `Devices.UUID` or `Devices.Configuration`, which can be promoted on 120s timeout under `L-02` or written directly by `PUT /device`):
+  1. **If matching `configure` command is found in `CommandList`:**
+     1. `Status` in `{"timedout", "expired"}` → `"timedout"`
+     2. `Status` in `{"pending", "executed", "executing"}` (and `Completed == 0`) → `"pending"`
+     3. `Completed != 0` AND valid `Results.status` JSON AND `ErrorCode != 2` → **`"applied"`** *(matches OWGW `Devices` promotion `L-02` for `ErrorCode == 0` and partial-apply `ErrorCode != 2` per `A-01`, even if a caller passed `?strict=true` and got HTTP `400` / `Status="failed"`)*
+     4. Else (`ErrorCode == 2`, `Status == "failed"` without valid `Results.status`, or missing/malformed `Results.status`) → **`"failed"`** *(catches non-strict/async `ErrorCode == 2` saved with `Status="completed"`, non-retried disconnects, and malformed replies)*
+  2. **If no matching `configure` command is found in `CommandList`** (e.g., deleted by `RemoveOldCommands`, pruned by `StorageArchiver`, or bypassed via `PUT /device`):
+     1. `N == Device.pendingUUID` → `"pending"`
+     2. Else → **`"unknown"`** (always **`HTTP 200 OK`** with full device/latest-command state per `RF-08`, `GW-86-01`, `GW-86-05`)
+  - *When `?includeConfig=true`:* return `"configuration"` (from matched `Cmd.Details["config"]` if found, else `Devices.Configuration`) and `"pendingConfiguration"` if present.
 - **Errors:** `400` (invalid serial/params), `401`/`403` (unauthorized / non-`Internal_` & non-`ROOT`), `404` (device `{serialNumber}` not found only).
 
 ---
@@ -103,9 +108,14 @@ Reviewers (human and AI) should cross-reference the sibling PRs below to verify 
 ### Implementation touchpoints
 - **`src/GWKafkaEvents.h`:** Extend `DeviceConfigurationChangeKafkaEvent` (`topic: device_event_queue`, `key: serialNumber`) to always set `serialNumber`, `configurationUuid`, `commandUuid`, `status` (`"SUCCESS"` | `"FAILED"` | `"TIMEDOUT"` per `RF-01`, `RF-09`), and on `"FAILED"` / `"TIMEDOUT"` include `errorCode` and `errorText`.
 - **Payload size & compression (`RF-10`):** Extract `configurationUuid` and `config` from uncompressed `Cmd.Details` (fixing `compress_cmd = true`). On `"SUCCESS"`, check `os.str().size() + 1024 > KafkaManagerMaximumPayloadSize()` (`250,000` default) before embedding `configuration` (otherwise `configuration: "{}"`, `configurationTooBig: true` while retaining all correlation fields; MDU MUST explicitly call `GET .../configuration-state?includeConfig=true` and fail closed on REST error). On `"FAILED"` or `"TIMEDOUT"`, pass `config_ = nullptr` (omit `configuration`).
+- **Consistent gateway-outcome predicate (`GW-86-02`, Finding 1):** Distinguish caller-specific HTTP response from canonical gateway outcome:
+  - **Caller sync HTTP (`POST /configure?strict=true`):** Preserves legacy `L-02` caller contract (returns HTTP `400` and `CommandList.Status = "failed"` on any `ErrorCode != 0`).
+  - **Canonical outcome (Kafka `unit.configuration_change` & REST `GetConfigurationState`):** Always reflects actual gateway application regardless of `?strict`:
+    - **`SUCCESS` / `applied`:** Valid `result.status` is present (`Completed != 0` in `CommandList`) AND `ErrorCode != 2` (`0` or partial-apply `ErrorCode != 2` per `A-01`).
+    - **`FAILED` / `failed`:** `ErrorCode == 2`, missing/invalid `result.status`, or non-retried disconnect (`Results` empty).
 - **Emission triggers:**
-  - `RESTAPI_RPC::WaitForCommand`: Emit `"SUCCESS"` on `ErrorCode != 2` with valid `result.status` in non-strict mode (`RF-02`; matches `Devices` promotion for `ErrorCode == 0` or partial-apply non-`2`); emit `"FAILED"` on `ErrorCode == 2`, `?strict=true` with `ErrorCode != 0`, missing `result`/`status`, or non-retried disconnect; emit nothing on `COMMAND_PENDING` (120s RPC timeout stays `pending` until OWGW flips to `timedout`/`expired`, `RF-01`).
-  - `CommandManager::CompleteConfigureCommand`: Guard `Status->has("error")` defensively when constructing the Kafka event (`RF-05`); look up `Cmd.Details` via `GetCommand(Command.UUID, ...)` (fallback `Devices.pendingUUID`); emit `"SUCCESS"` on `Error != 2` (valid `result.status`), `"FAILED"` on `Error == 2` or invalid/missing `result`/`status`.
+  - `RESTAPI_RPC::WaitForCommand`: Emit `"SUCCESS"` when `result.status` is valid and `ErrorCode != 2` (even when `?strict=true` returns HTTP `400` to the sync caller); emit `"FAILED"` on `ErrorCode == 2`, missing `result`/`status`, or non-retried disconnect; emit nothing on `COMMAND_PENDING` (120s RPC timeout stays `pending` until OWGW flips to `timedout`/`expired`, `RF-01`).
+  - `CommandManager::CompleteConfigureCommand`: Guard `Status->has("error")` defensively when constructing the Kafka event (`RF-05`); look up `Cmd.Details` via `GetCommand(Command.UUID, ...)` (fallback `Devices.pendingUUID`); emit `"SUCCESS"` when `result.status` is valid and `Error != 2`, `"FAILED"` on `Error == 2` or invalid/missing `result`/`status`.
   - Timeout / Expiry (`RF-01`, `RF-04`): In **`RemoveTimedOutCommands()`**, **`RemovedExpiredCommands()`** (offline `Executed = 0` expiries), and **`SetCommandTimedOut()`** (`src/storage/storage_command.cpp`), restrict both transactional `SELECT` (`Command = 'configure'`) and `UPDATE` with **`AND Status IN ('pending', 'executed', 'executing')`**. Emit `"TIMEDOUT"` (`errorCode: -1`, `errorText: "Command timed out"`) once per command transition (`Completed` remains `0`; prevents 30s duplicate emission and `'expired' -> 'timedout'` overwrites). `KafkaManager` stays best-effort async; MDU deduplicates idempotently and reconciles via REST.
 
 ### Event schemas
@@ -130,10 +140,10 @@ Reviewers (human and AI) should cross-reference the sibling PRs below to verify 
 
 - Preserve existing `POST /configure`, `GET /device/{serial}`, `GET /commands`, OWSEC/internal auth, and AP/switch workflows; restrict `GET /configuration-state` to `Internal_` or `ROOT`, default `includeConfig=false`, omit `configuration` on `FAILED`/`TIMEDOUT` Kafka events, and never log secrets.
 - **Verification cases:**
-  - **T-01:** Sync `POST /configure` (`ErrorCode == 0` and non-`2` partial apply `ErrorCode == 1`) with `compress_cmd=false`, `compress_cmd=true`, and `> 250 KB` config emits `unit.configuration_change` (`status: "SUCCESS"`, correlation fields, and `configurationTooBig: true` when oversized).
-  - **T-02 / T-04:** `ErrorCode == 2` / malformed reply emits `"FAILED"`; `RemoveTimedOutCommands()`, `RemovedExpiredCommands()`, and `SetCommandTimedOut()` each emit `"TIMEDOUT"` (`errorCode: -1`) **once** without 30s repeats.
-  - **T-03:** Offline/120s `COMMAND_PENDING` emits nothing while queued (`GetConfigurationState()` reports `"pending"` via command-first precedence despite `L-02`), then emits `"SUCCESS"` on async apply (or `"TIMEDOUT"` on expiry).
-  - **T-05 / T-06:** `GET /api/v1/device/{serial}/configuration-state` enforces auth (`200` for `Internal_`/`ROOT`, `401`/`403` for `SUBSCRIBER`/`ADMIN`/regular tokens), omits config unless `?includeConfig=true`, returns `200` (`state: "unknown"`) when `?uuid` is missing vs `404` when device is missing, and survives `20+` non-`configure` telemetry commands (`RF-06`); existing AP/switch/OWLS tests pass with zero DB changes.
+  - **T-01:** Sync `POST /configure` (`ErrorCode == 0` and partial apply `ErrorCode == 1`, including `?strict=true` returning HTTP `400` while device applied `ErrorCode == 1`) with `compress_cmd=false`, `compress_cmd=true`, and `> 250 KB` config emits `unit.configuration_change` (`status: "SUCCESS"`, correlation fields, and `configurationTooBig: true` when oversized) and reconciles via REST as `"applied"`.
+  - **T-02 / T-04:** `ErrorCode == 2` or malformed/missing `result.status` emits Kafka `"FAILED"` and reconciles via REST as `"failed"` consistently across sync and async paths; `RemoveTimedOutCommands()`, `RemovedExpiredCommands()`, and `SetCommandTimedOut()` each emit `"TIMEDOUT"` (`errorCode: -1`) **once** without 30s repeats.
+  - **T-03:** Offline/120s `COMMAND_PENDING` emits nothing while queued (`GetConfigurationState()` reports `"pending"` despite `L-02` `Devices.UUID` promotion), then emits `"SUCCESS"` on async apply (or `"TIMEDOUT"` on expiry). If a subsequent `configure` deletes the `completed=0` row via `RemoveOldCommands()`, `?uuid=<N>` returns `"unknown"` (never `"applied"`).
+  - **T-05 / T-06:** `GET /api/v1/device/{serial}/configuration-state` enforces auth (`200` for `Internal_`/`ROOT`, `401`/`403` for `SUBSCRIBER`/`ADMIN`/regular tokens), omits config unless `?includeConfig=true`, returns `200` (`state: "unknown"`) when `?uuid` is missing from `CommandList` (even if `Devices.UUID == N` or `Device.UUID > N`) vs `404` when device is missing, finds target `uuid` beyond `20+` `configure` commands without substring collisions (`GW-86-05`), and existing AP/switch/OWLS tests pass with zero DB changes.
 
 ---
 
@@ -143,7 +153,7 @@ The legacy OWGW components below are intentionally left untouched; this specific
 
 | ID | Legacy Area (Out of Scope) | Existing Behavior Preserved Untouched |
 | :--- | :--- | :--- |
-| **L-01** | `uuid` allocation (`SetPendingDeviceConfiguration`, `RESTAPI_device_handler`) | Wall-clock `time(nullptr)` / `Utils::Now()` allocation retained (`MDU-GW-02`, `AC-GW-07`). |
+| **L-01** | `uuid` allocation (`SetPendingDeviceConfiguration`, `RESTAPI_device_handler`) | Wall-clock `time(nullptr)` / `Utils::Now()` allocation retained (`MDU-GW-02`, `AC-GW-07`); atomic monotonic allocator (`GW-86-03`) deferred to follow-up ticket. |
 | **L-02** | `Configure()` / `WaitForCommand()` promotion & `ErrorCode != 2` handling | `Cmd.Executed` set before `wait_for`; rollback only on `ErrorCode == 2` (`MDU-GW-03`, `AC-GW-01`). |
 | **L-03** | `CommandManager` scheduler, `RemoveOldCommands`, and mutex locking | Existing retry scheduling, `SetCommandExecuted` on send, command replacement, and locking retained (`MDU-GW-06`, `07`). |
 | **L-04** | `AP_LookForUpgrade` & `AP_Process_state` sync paths | Existing `LookForUpgrade` and `Process_state` behavior retained untouched (`MDU-GW-02`, `06`, `08`). |
@@ -159,20 +169,24 @@ The legacy OWGW components below are intentionally left untouched; this specific
 | ID | Review Finding | Partial Overlap | Decision | Resolution / Spec Impact |
 | :--- | :--- | :--- | :--- | :--- |
 | **RF-01** | Timeout vs. confirmed command failure | — | Clarify & Keep Legacy | Keep legacy `WaitForCommand()`/`Configure()` untouched (`L-02`). Emit Kafka `status: "TIMEDOUT"` (`errorText: "Command timed out"`) only when command transitions to `timedout`/`expired` (§4); REST `?uuid` uses command-first precedence so `pending`/`timedout` beats early 120s `Devices.UUID` promotion (§3). |
-| **RF-02** | False `applied` status & legacy promotion | Partial: RF-01, RF-07 | Align w/ OWGW | Non-`2` errors (e.g., `ErrorCode == 1` partial apply) are treated as `SUCCESS` to match OWGW `Devices` promotion (`L981`, `L139`); 120s stays `pending` until flipped to `timedout` (`RF-01`). Gate non-`2` semantics via `A-01`. |
+| **RF-02** | False `applied` status & legacy promotion | Partial: RF-01, RF-07, GW-86-01, GW-86-02 | Superseded by `GW-86-01` / `GW-86-02` | Legacy `Devices` promotion untouched (`L-02`), but REST reconciliation never infers `"applied"` from `Devices.UUID` (`GW-86-01`), and `"SUCCESS"`/`"applied"` requires `Completed != 0` + valid `Results.status` + `ErrorCode != 2` (`GW-86-02`, gated on `A-01`). |
 | **RF-03** | Full config exposure on REST (`includeConfig=true`) | — | Address Now | Enforce `Internal_` or `SecurityObjects::ROOT` auth check in `GetConfigurationState()` (blocking `SUBSCRIBER`, `ADMIN`, regular tokens on `ExtRouter`) and default `includeConfig=false` (§3). |
 | **RF-04** | Kafka reliability, duplicates & terminal-state consistency | Partial: RF-01 | Address Now (Targeted) | Guard transactional `SELECT` (`Command='configure'`) + `UPDATE` with `AND Status IN ('pending', 'executed', 'executing')` in `RemoveTimedOutCommands()`, `RemovedExpiredCommands()`, and `SetCommandTimedOut()` (`Completed` stays `0`, prevents 30s repeats and `'expired'->'timedout'` overwrites). `KafkaManager` stays best-effort + MDU idempotency/REST (§4). |
-| **RF-05** | Inconsistent definition of command success | Partial: RF-02 | Deferred / Ignored | Ignore legacy predicate discrepancy for now (rare edge case); still guard `Status->has("error")` when building Kafka events in `CompleteConfigureCommand()` (§4). |
-| **RF-06** | `GetNewestCommands(..., 20)` query limit | — | Address Now | Add `GetNewestConfigureCommands(..., 20)` filtering `WHERE SerialNumber=? AND Command='configure' ORDER BY Submitted DESC` using existing `CommandListIndex (SerialNumber, Submitted)` (§3). Leaves `GetNewestCommands()` and schema untouched. |
-| **RF-07** | `superseded` status based on UUID ordering | Partial: RF-02, RF-08 | Deferred / Ignored | Keep `Device.UUID > N` → `"superseded"` as-is after command-first checks (§3). MDU must still inspect `configuration` via `?includeConfig=true` rather than inferring apt policy from UUID ordering alone (`A-03`). |
+| **RF-05** | Inconsistent definition of command success | Partial: RF-02, GW-86-02 | Superseded by `GW-86-02` | Unified Kafka/REST predicate (`Completed != 0` + valid `result.status` + `ErrorCode != 2`); guard `Status->has("error")` in `CompleteConfigureCommand()` (§4); legacy `Devices` table promotion stays `L-02`. |
+| **RF-06** | `GetNewestCommands(..., 20)` query limit | Partial: GW-86-05 | Superseded by `GW-86-05` | Keep `GetNewestConfigureCommands(..., 1)` only for `latestConfigureCommand`; `?uuid=<N>` uses `GetConfigureCommandByConfigUUID()` with no `LIMIT 20` (§3). |
+| **RF-07** | `superseded` status based on UUID ordering | Partial: RF-02, RF-08, GW-86-01 | Superseded by `GW-86-01` | Removed `Device.UUID > N -> "superseded"` fallback; missing `CommandList` evidence returns `"unknown"` (§3). |
 | **RF-08** | Inconsistent behavior for unknown UUIDs (`404` vs `200`) | Partial: RF-07 | Clarify Spec | Remove `"or 404 TBD"`: return `404 Not Found` **only** when `{serialNumber}` does not exist; return `200 OK` with full device state and `requested.state = "unknown"` when `{serialNumber}` exists (§3). |
 | **RF-09** | Reusing `unit.configuration_change` for failures | — | Clarify & Gate (`A-02`) | Reuse `unit.configuration_change` for `status` in `{"SUCCESS", "FAILED", "TIMEDOUT"}` (§4); requires explicit `A-02` sign-off confirming MDU filters on `payload.status` and OWLS checks `payload.status == "SUCCESS"`. |
 | **RF-10** | Oversized config (`configurationTooBig`) & reconciliation | Partial: RF-04 | Clarify Spec | Retain compact correlation fields + `configurationTooBig: true` (`RF-04`); MDU must explicitly pass `?includeConfig=true` (per `RF-03` default `false`) for policy inspection and fail closed on REST error (§4). |
+| **GW-86-01** | False `applied` confirmation via `Device.UUID` / missing command row | Partial: RF-01, RF-02, RF-07 | Address Now | Require positive `CommandList` evidence (`Completed != 0`, valid `Results.status`, `ErrorCode != 2`) for `"applied"`; never infer `"applied"` from `Devices.UUID`/`Devices.Configuration`; return `"unknown"` when evidence is unavailable (§3). |
+| **GW-86-02** | Partial config (`ErrorCode != 2`) & sync/async/strict predicate mismatch | Partial: RF-02, RF-05 | Address Now (`ErrorCode != 2` canonical) | Separate caller sync HTTP `?strict=true` (`400`) from canonical gateway outcome: across sync, async, Kafka, and REST, `Completed != 0` + valid `result.status` + `ErrorCode != 2` → `"SUCCESS"`/`"applied"` (aligned with OWGW `Devices` promotion, gated on `A-01`); `ErrorCode == 2` or missing `result.status` → `"FAILED"`/`"failed"`. |
+| **GW-86-03** | Duplicate/non-monotonic UUIDs in `SetPendingDeviceConfiguration()` | — | Deferred (Follow-up) | Defer atomic monotonic per-gateway UUID allocator (`L-01`) to a follow-up ticket; tracked in §8 (`A-03`). |
+| **GW-86-05** | Reconciliation limited to latest 20 configurations | Partial: RF-06, GW-86-01 | Address Now | Remove `LIMIT 20`; add `GetConfigureCommandByConfigUUID()` using SQL `Details LIKE '%"uuid":<N>%'` pre-filter + exact C++ JSON `"uuid"` verification, returning `"unknown"` if unavailable (§3). |
 
 ---
 
 ## 8. External sign-off items
 
-- [ ] **OLG Firmware (`A-01`):** Confirm `ErrorCode == 2` strictly on rejected configure, non-`2` only when committed MDU policy is active, and post-reboot `uuid <= lastAppliedUuid` rejection.
-- [ ] **MDU & OWLS (`A-02`):** Confirm `unit.configuration_change` (`payload.status` in `SUCCESS` / `FAILED` / `TIMEDOUT`, with OWLS gating on `"SUCCESS"`), explicit `?includeConfig=true` usage, and `GET /api/v1/device/{serialNumber}/configuration-state` contract.
-- [ ] **Architecture / OWPROV / MDU (`A-03`):** Acknowledge that legacy OWGW behaviors (`L-01`–`L-06`) remain untouched and `RF-05` / `RF-07` are left unchanged for this MDU integration.
+- [ ] **OLG Firmware (`A-01`):** Confirm `ErrorCode == 2` strictly on rejected/uncommitted configure, `ErrorCode != 2` (`0` or `1`) only when committed MDU policy is active, and post-reboot `uuid <= lastAppliedUuid` rejection.
+- [ ] **MDU & OWLS (`A-02`):** Confirm `unit.configuration_change` (`payload.status` in `SUCCESS` / `FAILED` / `TIMEDOUT`, with OWLS gating on `"SUCCESS"`), explicit `?includeConfig=true` usage, and `GET /api/v1/device/{serialNumber}/configuration-state` contract (`"unknown"` triggers conservative MDU/OWPROV re-reconciliation).
+- [ ] **Architecture / OWPROV / MDU (`A-03`):** Acknowledge that legacy OWGW behaviors (`L-01`–`L-06`) remain untouched for this MDU integration, and track **`GW-86-03`** (atomic, durable, monotonic per-gateway UUID allocator in `SetPendingDeviceConfiguration()` and `RESTAPI_device_handler::DoPut()`) as a follow-up ticket.
