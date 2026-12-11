@@ -73,7 +73,7 @@ COPY --from=valijson-build /usr/local/include /usr/local/include
 WORKDIR /${APP_NAME}
 RUN mkdir cmake-build
 WORKDIR /${APP_NAME}/cmake-build
-RUN cmake ..
+RUN cmake -DBUILD_TESTING=OFF ..
 RUN cmake --build . --config Release -j8
 
 FROM debian:$DEBIAN_VERSION
