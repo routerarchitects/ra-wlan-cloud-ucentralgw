@@ -102,7 +102,13 @@ namespace {
 			ProcessJSONRPCResult(reply);
 		}
 
-		void Disconnect() { Server_.EndSession(State_.sessionId, SerialNumberInt_); }
+		void Disconnect() {
+			if (&Server_ != AP_KAFKA_Server()) {
+				Server_.EndSession(State_.sessionId, SerialNumberInt_);
+			} else {
+				State_.Connected = false;
+			}
+		}
 		void Release() { Release_.set(); }
 
 		Frame WaitForFrame(std::size_t index = 0) {
@@ -136,10 +142,20 @@ namespace {
 			Thread_.start(*this);
 		}
 
-		~Worker() override { Thread_.join(); }
+		~Worker() override {
+			if (!Joined_) {
+				try {
+					Thread_.join();
+				} catch (...) {
+				}
+			}
+		}
 
 		void Finish() {
-			Thread_.join();
+			if (!Joined_) {
+				Joined_ = true;
+				Thread_.join();
+			}
 			Result_.get();
 		}
 
@@ -149,6 +165,7 @@ namespace {
 		std::packaged_task<void()> Work_;
 		std::future<void> Result_;
 		Poco::Thread Thread_;
+		bool Joined_ = false;
 	};
 
 	class Gateway {
@@ -224,7 +241,32 @@ namespace {
 			  "request must match the device command route");
 		RESTAPI_GenericServerAccounting accounting;
 		RESTAPI_device_commandHandler handler(bindings, Poco::Logger::root(), accounting, 1, true);
-		handler.handleRequest(request, response);
+		if (Poco::Thread::current() != nullptr) {
+			handler.handleRequest(request, response);
+		} else {
+			struct RequestRunner : Poco::Runnable {
+				RESTAPI_device_commandHandler &Handler;
+				Test::MockHTTPServerRequest &Request;
+				Test::MockHTTPServerResponse &Response;
+				std::exception_ptr Failure;
+				RequestRunner(RESTAPI_device_commandHandler &h, Test::MockHTTPServerRequest &req,
+							  Test::MockHTTPServerResponse &res)
+					: Handler(h), Request(req), Response(res) {}
+				void run() override {
+					try {
+						Handler.handleRequest(Request, Response);
+					} catch (...) {
+						Failure = std::current_exception();
+					}
+				}
+			} runner(handler, request, response);
+			Poco::Thread thread("test-http-worker");
+			thread.start(runner);
+			thread.join();
+			if (runner.Failure) {
+				std::rethrow_exception(runner.Failure);
+			}
+		}
 
 		const auto payload = response.Body();
 		Check(!payload.empty(), command + " for " + serial + " returned an empty HTTP " +
