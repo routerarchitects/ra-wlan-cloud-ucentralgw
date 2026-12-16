@@ -47,6 +47,7 @@
 #include "framework/KafkaManager.h"
 #include "framework/MicroServiceFuncs.h"
 #include "framework/RESTAPI_GenericServerAccounting.h"
+#include "mock_http.h"
 
 namespace OpenWifi {
 
@@ -213,6 +214,8 @@ namespace OpenWifi {
 } // namespace OpenWifi
 
 using namespace OpenWifi;
+using OpenWifi::Test::MockHTTPServerRequest;
+using OpenWifi::Test::MockHTTPServerResponse;
 
 namespace {
 
@@ -223,54 +226,6 @@ namespace {
 		}
 	}
 
-	class MockHTTPServerResponse : public Poco::Net::HTTPServerResponse {
-	  public:
-		void sendContinue() override {}
-		std::ostream &send() override {
-			sent_ = true;
-			return body_;
-		}
-		void sendFile(const std::string &, const std::string &) override { sent_ = true; }
-		void sendBuffer(const void *pBuffer, std::size_t length) override {
-			sent_ = true;
-			body_.write(static_cast<const char *>(pBuffer), static_cast<std::streamsize>(length));
-		}
-		void redirect(const std::string &, HTTPStatus status) override {
-			setStatus(status);
-			sent_ = true;
-		}
-		void requireAuthentication(const std::string &) override {
-			setStatus(HTTP_UNAUTHORIZED);
-			sent_ = true;
-		}
-		bool sent() const override { return sent_; }
-
-		std::string Body() const { return body_.str(); }
-
-	  private:
-		bool sent_ = false;
-		std::ostringstream body_;
-	};
-
-	class MockHTTPServerRequest : public Poco::Net::HTTPServerRequest {
-	  public:
-		explicit MockHTTPServerRequest(Poco::Net::HTTPServerResponse &resp)
-			: response_(resp), params_(new Poco::Net::HTTPServerParams) {}
-
-		std::istream &stream() override { return emptyBody_; }
-		const Poco::Net::SocketAddress &clientAddress() const override { return clientAddr_; }
-		const Poco::Net::SocketAddress &serverAddress() const override { return serverAddr_; }
-		const Poco::Net::HTTPServerParams &serverParams() const override { return *params_; }
-		Poco::Net::HTTPServerResponse &response() const override { return response_; }
-		bool secure() const override { return true; }
-
-	  private:
-		Poco::Net::HTTPServerResponse &response_;
-		Poco::AutoPtr<Poco::Net::HTTPServerParams> params_;
-		Poco::Net::SocketAddress clientAddr_{"127.0.0.1", 12345};
-		Poco::Net::SocketAddress serverAddr_{"127.0.0.1", 17002};
-		std::istringstream emptyBody_;
-	};
 
 	struct HttpResponseResult {
 		Poco::Net::HTTPResponse::HTTPStatus status;

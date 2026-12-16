@@ -77,8 +77,10 @@ namespace OpenWifi {
 									CompleteConfigureCommand(RPC->second, Payload,
 															 rpc_execution_time);
 								} else {
-									StorageService()->CommandCompleted(RPC->second.UUID, Payload,
+									if (!RPC->second.OnlineOnly) {
+										StorageService()->CommandCompleted(RPC->second.UUID, Payload,
 																	   rpc_execution_time, true);
+									}
 									if (RPC->second.rpc_entry) {
 										TmpRpcEntry = RPC->second.rpc_entry;
 									}
@@ -282,6 +284,62 @@ namespace OpenWifi {
 			[C](const std::pair<std::uint64_t, CommandInfo> &r) { return r.second.UUID == C; });
 	}
 
+	CommandManager::UpgradeReservation::~UpgradeReservation() {
+		if (Manager_) {
+			std::lock_guard Lock(Manager_->LocalMutex_);
+			Manager_->UpgradeReservations_.erase(Serial_);
+		}
+	}
+
+	CommandManager::UpgradeReservation CommandManager::ReserveUpgrade(
+		const std::string &SerialNumber, const std::string &UUID, std::string &BusyUUID,
+		APCommands::Commands &BusyCommand, bool CheckPending) {
+		auto Serial = Utils::SerialNumberToInt(SerialNumber);
+		std::lock_guard Lock(LocalMutex_);
+		if (CheckPending) {
+			if (!StorageService()->GetPendingUpgradeUUID(SerialNumber, BusyUUID)) {
+				return {};
+			}
+			if (!BusyUUID.empty()) {
+				BusyCommand = APCommands::Commands::upgrade;
+				return {};
+			}
+		}
+		if (auto Existing = UpgradeReservations_.find(Serial); Existing != UpgradeReservations_.end()) {
+			BusyUUID = Existing->second;
+			BusyCommand = APCommands::Commands::upgrade;
+			return {};
+		}
+		if (FindRunningCommand(Serial, BusyUUID, BusyCommand)) {
+			return {};
+		}
+		UpgradeReservations_.emplace(Serial, UUID);
+		return UpgradeReservation(*this, Serial);
+	}
+
+	bool CommandManager::FindRunningCommand(std::uint64_t SerialNumber, std::string &UUID,
+											 APCommands::Commands &Command) const {
+		for (const auto &[Id, Request] : OutStandingRequests_) {
+			if (Request.SerialNumber == SerialNumber) {
+				UUID = Request.UUID;
+				Command = Request.Command;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	bool CommandManager::CommandRunningForDevice(std::uint64_t SerialNumber, std::string &UUID,
+												  APCommands::Commands &Command) {
+		std::lock_guard Lock(LocalMutex_);
+		if (auto Upgrade = UpgradeReservations_.find(SerialNumber); Upgrade != UpgradeReservations_.end()) {
+			UUID = Upgrade->second;
+			Command = APCommands::Commands::upgrade;
+			return true;
+		}
+		return FindRunningCommand(SerialNumber, UUID, Command);
+	}
+
 	void CommandManager::onCommandRunnerTimer([[maybe_unused]] Poco::Timer &timer) {
 		Utils::SetThreadName("cmd:schdlr");
 		Poco::Logger &MyLogger = Poco::Logger::get("CMD-MGR-SCHEDULER");
@@ -342,8 +400,12 @@ namespace OpenWifi {
 
 							std::string ExecutingUUID;
 							APCommands::Commands ExecutingCommand = APCommands::Commands::unknown;
-							if (CommandRunningForDevice(SerialNumberInt, ExecutingUUID,
-														ExecutingCommand)) {
+							const bool IsUpgrade = Cmd.Command == uCentralProtocol::UPGRADE;
+							auto Reservation = IsUpgrade
+								? ReserveUpgrade(Cmd.SerialNumber, Cmd.UUID, ExecutingUUID, ExecutingCommand)
+								: UpgradeReservation{};
+							if (IsUpgrade ? !Reservation : CommandRunningForDevice(
+									SerialNumberInt, ExecutingUUID, ExecutingCommand)) {
 								poco_trace(
 									MyLogger,
 									fmt::format("{}: Serial={} Command={} Device is already busy "
@@ -352,6 +414,15 @@ namespace OpenWifi {
 												ExecutingUUID,
 												APCommands::to_string(ExecutingCommand)));
 								continue;
+							}
+							if (IsUpgrade) {
+								// The scheduler's batch may predate cancellation or another dispatch.
+								GWObjects::CommandDetails Current;
+								if (!StorageService()->GetCommand(Cmd.UUID, Current) || Current.Executed ||
+									Current.Completed || Current.RunAt > now) {
+									continue;
+								}
+								Cmd = std::move(Current);
 							}
 
 							Poco::JSON::Parser P;
@@ -411,7 +482,8 @@ namespace OpenWifi {
 	std::shared_ptr<CommandManager::promise_type_t> CommandManager::PostCommand(
 		uint64_t RPC_ID, APCommands::Commands Command, const std::string &SerialNumber,
 		const std::string &CommandStr, const Poco::JSON::Object &Params, const std::string &UUID,
-		bool oneway_rpc, [[maybe_unused]] bool disk_only, bool &Sent, bool rpc, bool Deferred,std::chrono::milliseconds WaitTimeInMs) {
+		bool oneway_rpc, [[maybe_unused]] bool disk_only, bool &Sent, bool rpc, bool Deferred,
+		std::chrono::milliseconds WaitTimeInMs, bool OnlineOnly) {
 
 		auto SerialNumberInt = Utils::SerialNumberToInt(SerialNumber);
 		Sent = false;
@@ -423,6 +495,7 @@ namespace OpenWifi {
 		CInfo.SerialNumber = SerialNumberInt;
 		CInfo.Command = Command;
 		CInfo.Deferred = Deferred;
+		CInfo.OnlineOnly = OnlineOnly;
 		CInfo.UUID = UUID;
 		if (Command == APCommands::Commands::script && Deferred) {
 			CInfo.State = 2;
@@ -443,7 +516,7 @@ namespace OpenWifi {
 		//	Do not change the order. It is possible that an RPC completes before it is entered in
 		// the map. So we insert it 	first, even if we may need to remove it later upon failure.
 		if (!oneway_rpc) {
-			std::lock_guard M(Mutex_);
+			std::lock_guard Lock(LocalMutex_);
 			OutStandingRequests_[RPC_ID] = CInfo;
 		}
 		if (GetAPServer()->SendFrame(SerialNumber, ToSend.str(), WaitTimeInMs)) {
@@ -451,7 +524,7 @@ namespace OpenWifi {
 			Sent = true;
 			return CInfo.rpc_entry;
 		} else if (!oneway_rpc) {
-			std::lock_guard M(Mutex_);
+			std::lock_guard Lock(LocalMutex_);
 			OutStandingRequests_.erase(RPC_ID);
 		}
 

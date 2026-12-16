@@ -174,17 +174,17 @@ namespace OpenWifi {
 	}
 
 	bool Storage::AddCommand(std::string &SerialNumber, GWObjects::CommandDetails &Command,
-							 CommandExecutionType Type) {
+							 CommandExecutionType Type, bool ConfirmedDispatch) {
 		try {
 			auto Now = Utils::Now();
 
 			Command.Status = to_string(Type);
 
-			if (Type == CommandExecutionType::COMMAND_COMPLETED ||
+			if (!ConfirmedDispatch && (Type == CommandExecutionType::COMMAND_COMPLETED ||
 				Type == CommandExecutionType::COMMAND_TIMEDOUT ||
 				Type == CommandExecutionType::COMMAND_FAILED ||
 				Type == CommandExecutionType::COMMAND_EXPIRED ||
-				Type == CommandExecutionType::COMMAND_EXECUTED) {
+				Type == CommandExecutionType::COMMAND_EXECUTED)) {
 				Command.Executed = Now;
 			}
 
@@ -199,7 +199,9 @@ namespace OpenWifi {
 
 			bool Exists = GetCommand(Command.UUID, ExistingCmd);
 
-			RemoveOldCommands(SerialNumber, Command.Command, Command.UUID);
+			if (!ConfirmedDispatch) {
+				RemoveOldCommands(SerialNumber, Command.Command, Command.UUID);
+			}
 
 			// true, if file response arrived first
 			if (Exists) {
@@ -234,6 +236,25 @@ namespace OpenWifi {
 			Logger().log(E);
 		}
 		return false;
+	}
+
+	bool Storage::GetPendingUpgradeUUID(const std::string &SerialNumber, std::string &UUID) {
+		try {
+			Poco::Data::Session Sess = Pool_->get();
+			Poco::Data::Statement Select(Sess);
+			std::string Query{"SELECT UUID FROM CommandList WHERE SerialNumber=? AND "
+							  "Command='upgrade' AND Status='pending' AND Completed=0 "
+							  "ORDER BY Submitted ASC, UUID ASC"};
+			auto Serial = SerialNumber;
+			UUID.clear();
+			Select << ConvertParams(Query) + ComputeRange(0, 1), Poco::Data::Keywords::into(UUID),
+				Poco::Data::Keywords::use(Serial);
+			Select.execute();
+			return true;
+		} catch (const Poco::Exception &E) {
+			Logger().log(E);
+			return false;
+		}
 	}
 
 	bool Storage::GetCommands(std::string &SerialNumber, uint64_t FromDate, uint64_t ToDate,

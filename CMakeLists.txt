@@ -73,7 +73,7 @@ configure_file(src/ow_version.h.in ${PROJECT_SOURCE_DIR}/src/ow_version.h @ONLY)
 
 add_compile_options(-Wall -Wextra)
 
-add_executable( owgw
+add_library(owgw_core OBJECT
         build
         src/ow_version.h.in
         src/framework/CountryCodes.h
@@ -226,17 +226,20 @@ if(NOT SMALL_BUILD)
 
 endif()
 
+add_executable(owgw src/main.cpp)
+target_link_libraries(owgw PRIVATE owgw_core)
+
 INSTALL(TARGETS owgw
         RUNTIME DESTINATION /usr/bin
 )
 
-target_link_libraries(owgw PUBLIC
+target_link_libraries(owgw_core PUBLIC
         ${Poco_LIBRARIES}
         ${ZLIB_LIBRARIES}
 )
 
 if(NOT SMALL_BUILD)
-    target_link_libraries(owgw PUBLIC
+    target_link_libraries(owgw_core PUBLIC
             ${MySQL_LIBRARIES}
             ${ZLIB_LIBRARIES}
             CppKafka::cppkafka
@@ -244,7 +247,7 @@ if(NOT SMALL_BUILD)
             resolv
     )
     if(UNIX AND NOT APPLE)
-        target_link_libraries(owgw PUBLIC PocoJSON)
+        target_link_libraries(owgw_core PUBLIC PocoJSON)
     endif()
 endif()
 
@@ -279,4 +282,8 @@ if(NOT SMALL_BUILD)
     endif()
 
     add_test(NAME devices_delta_test COMMAND devices_delta_test)
+
+    add_executable(online_only_upgrade_test tests/online_only_upgrade_test.cpp)
+    target_link_libraries(online_only_upgrade_test PRIVATE owgw_core)
+    add_test(NAME online_only_upgrade_test COMMAND online_only_upgrade_test)
 endif()
