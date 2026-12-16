@@ -295,16 +295,7 @@ namespace OpenWifi {
 		const std::string &SerialNumber, const std::string &UUID, std::string &BusyUUID,
 		APCommands::Commands &BusyCommand, bool CheckPending) {
 		auto Serial = Utils::SerialNumberToInt(SerialNumber);
-		std::lock_guard Lock(LocalMutex_);
-		if (CheckPending) {
-			if (!StorageService()->GetPendingUpgradeUUID(SerialNumber, BusyUUID)) {
-				return {};
-			}
-			if (!BusyUUID.empty()) {
-				BusyCommand = APCommands::Commands::upgrade;
-				return {};
-			}
-		}
+		std::unique_lock Lock(LocalMutex_);
 		if (auto Existing = UpgradeReservations_.find(Serial); Existing != UpgradeReservations_.end()) {
 			BusyUUID = Existing->second;
 			BusyCommand = APCommands::Commands::upgrade;
@@ -314,7 +305,19 @@ namespace OpenWifi {
 			return {};
 		}
 		UpgradeReservations_.emplace(Serial, UUID);
-		return UpgradeReservation(*this, Serial);
+		UpgradeReservation Reservation(*this, Serial);
+		Lock.unlock();
+
+		if (CheckPending) {
+			if (!StorageService()->GetPendingUpgradeUUID(SerialNumber, BusyUUID)) {
+				return {};
+			}
+			if (!BusyUUID.empty()) {
+				BusyCommand = APCommands::Commands::upgrade;
+				return {};
+			}
+		}
+		return Reservation;
 	}
 
 	bool CommandManager::FindRunningCommand(std::uint64_t SerialNumber, std::string &UUID,

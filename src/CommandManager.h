@@ -48,6 +48,20 @@ namespace OpenWifi {
 			~UpgradeReservation();
 			UpgradeReservation(const UpgradeReservation &) = delete;
 			UpgradeReservation &operator=(const UpgradeReservation &) = delete;
+			UpgradeReservation(UpgradeReservation &&Other) noexcept
+				: Manager_(Other.Manager_), Serial_(Other.Serial_) {
+				Other.Manager_ = nullptr;
+				Other.Serial_ = 0;
+			}
+			UpgradeReservation &operator=(UpgradeReservation &&Other) noexcept {
+				if (this != &Other) {
+					Manager_ = Other.Manager_;
+					Serial_ = Other.Serial_;
+					Other.Manager_ = nullptr;
+					Other.Serial_ = 0;
+				}
+				return *this;
+			}
 			explicit operator bool() const { return Manager_ != nullptr; }
 
 		  private:
