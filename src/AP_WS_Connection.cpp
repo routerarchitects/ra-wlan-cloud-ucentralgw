@@ -28,6 +28,7 @@
 #include <AP_WS_Connection.h>
 #include <AP_WS_Server.h>
 #include <AP_ServerProvider.h>
+#include <CommandManager.h>
 #include <StorageService.h>
 #include <GWKafkaEvents.h>
 
@@ -322,21 +323,18 @@ namespace OpenWifi {
 		auto ParsedMessage = parser.parse(IncomingFrame_.begin());
 		auto IncomingJSON = ParsedMessage.extract<Poco::JSON::Object::Ptr>();
 
-		if (IncomingJSON->has(uCentralProtocol::JSONRPC)) {
-			if (IncomingJSON->has(uCentralProtocol::METHOD) &&
-				IncomingJSON->has(uCentralProtocol::PARAMS)) {
-				ProcessJSONRPCEvent(IncomingJSON);
-			} else if (IncomingJSON->has(uCentralProtocol::RESULT) &&
-					   IncomingJSON->has(uCentralProtocol::ID)) {
-				poco_trace(Logger_, fmt::format("RPC-RESULT({}): payload: {}", CId_,
-												IncomingFrame_.begin()));
-				ProcessJSONRPCResult(IncomingJSON);
-			} else {
-				poco_warning(
-					Logger_,
-					fmt::format("INVALID-PAYLOAD({}): Payload is not JSON-RPC 2.0: {}",
-								CId_, IncomingFrame_.begin()));
-			}
+		const bool HasJSONRPC = IncomingJSON->has(uCentralProtocol::JSONRPC);
+		if (HasJSONRPC && IncomingJSON->has(uCentralProtocol::METHOD) &&
+			IncomingJSON->has(uCentralProtocol::PARAMS)) {
+			ProcessJSONRPCEvent(IncomingJSON);
+		} else if (IncomingJSON->has(uCentralProtocol::ID) &&
+				   ((HasJSONRPC && IncomingJSON->has(uCentralProtocol::RESULT)) ||
+					CommandManager()->IsOnlineOnlyReply(SerialNumberInt_, IncomingJSON->get(uCentralProtocol::ID)))) {
+			poco_trace(Logger_, fmt::format("RPC-RESULT({}): payload: {}", CId_, IncomingFrame_.begin()));
+			ProcessJSONRPCResult(IncomingJSON);
+		} else if (HasJSONRPC) {
+			poco_warning(Logger_, fmt::format("INVALID-PAYLOAD({}): Payload is not JSON-RPC 2.0: {}",
+											 CId_, IncomingFrame_.begin()));
 		} else if (IncomingJSON->has(uCentralProtocol::RADIUS)) {
 			ProcessIncomingRadiusData(IncomingJSON);
 		} else {

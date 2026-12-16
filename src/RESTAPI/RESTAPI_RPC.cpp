@@ -28,6 +28,10 @@ namespace OpenWifi::RESTAPI_RPC {
 			using Status = Storage::CommandExecutionType;
 			Command.ErrorCode = 1;
 			Command.ErrorText = "Invalid upgrade acknowledgement";
+			const auto Version = Reply->get(uCentralProtocol::JSONRPC);
+			if (!Version.isString() || Version.toString() != uCentralProtocol::JSONRPC_VERSION) {
+				return Status::COMMAND_FAILED;
+			}
 
 			const auto RPCError = Reply->getObject(uCentralProtocol::ERROR);
 			const auto Result = RPCError ? RPCError : Reply->getObject(uCentralProtocol::RESULT);
@@ -137,7 +141,7 @@ namespace OpenWifi::RESTAPI_RPC {
 			CommandManager()->PostCommand(RPCID, Command, Cmd.SerialNumber, Cmd.Command, Params,
 										  Cmd.UUID, Sent, true, Deferred, WaitTimeInMs, OnlineOnly);
 
-		if (OnlineOnly && !Sent) {
+		if (OnlineOnly && (!Sent || rpc_endpoint == nullptr)) {
 			return Handler->BadRequest(RESTAPI::Errors::DeviceNotConnected);
 		}
 

@@ -150,6 +150,7 @@ namespace OpenWifi {
 
 		bool CommandRunningForDevice(std::uint64_t SerialNumber, std::string &UUID,
 									 APCommands::Commands &Command);
+		bool IsOnlineOnlyReply(std::uint64_t SerialNumber, const Poco::Dynamic::Var &ID) const;
 
 		inline void ClearQueue(std::uint64_t SerialNumber) {
 			std::lock_guard Lock(LocalMutex_);

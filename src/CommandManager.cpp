@@ -340,6 +340,17 @@ namespace OpenWifi {
 		return FindRunningCommand(SerialNumber, UUID, Command);
 	}
 
+	bool CommandManager::IsOnlineOnlyReply(std::uint64_t SerialNumber,
+										 const Poco::Dynamic::Var &ID) const {
+		if (!ID.isInteger() || ID.isBoolean() || (ID.isSigned() && ID.convert<std::int64_t>() < 0)) {
+			return false;
+		}
+		std::lock_guard Lock(LocalMutex_);
+		auto Request = OutStandingRequests_.find(ID.convert<std::uint64_t>());
+		return Request != OutStandingRequests_.end() && Request->second.SerialNumber == SerialNumber &&
+			   Request->second.OnlineOnly;
+	}
+
 	void CommandManager::onCommandRunnerTimer([[maybe_unused]] Poco::Timer &timer) {
 		Utils::SetThreadName("cmd:schdlr");
 		Poco::Logger &MyLogger = Poco::Logger::get("CMD-MGR-SCHEDULER");

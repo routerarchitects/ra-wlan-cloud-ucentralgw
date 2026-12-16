@@ -606,11 +606,13 @@ namespace OpenWifi {
 	}
 
 	[[nodiscard]] std::string MicroService::CreateUUID() {
+		static std::mutex Mutex;
 		static std::random_device rd;
 		static std::mt19937_64 gen(rd());
 		static std::uniform_int_distribution<> dis(0, 15);
 		static std::uniform_int_distribution<> dis2(8, 11);
 
+		std::lock_guard Lock(Mutex);
 		std::stringstream ss;
 		int i;
 		ss << std::hex;
