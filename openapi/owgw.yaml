@@ -600,16 +600,67 @@ components:
 
     UpgradeRequest:
       type: object
+      required:
+        - uri
+        - serialNumber
       properties:
         uri:
           type: string
         serialNumber:
           type: string
+          description: Must match the serial number in the request path.
         when:
           type: integer
           format: int64
+          description: Requested dispatch time as Unix time in seconds. Omit or set to zero for immediate dispatch.
         keepRedirector:
           type: boolean
+          default: true
+        onlineOnly:
+          type: boolean
+          default: false
+          description: >-
+            Set to true to require immediate dispatch over a direct WebSocket connection without queuing.
+            Omit when or set it to zero. Omission or false keeps existing scheduling and offline queuing behavior.
+      anyOf:
+        - properties:
+            onlineOnly:
+              enum: [false]
+        - properties:
+            when:
+              enum: [0]
+
+    UpgradeCommandResult:
+      type: object
+      required:
+        - UUID
+        - status
+        - errorCode
+        - errorText
+        - executed
+      properties:
+        UUID:
+          type: string
+          format: uuid
+          description: UUID of the upgrade command.
+        status:
+          type: string
+        errorCode:
+          type: integer
+          format: int64
+        errorText:
+          type: string
+          description: Error details for a rejected or invalid device reply.
+        executed:
+          type: integer
+          format: int64
+          description: For an online-only upgrade, the confirmed send time as Unix time in seconds.
+        details:
+          type: object
+          description: Command parameters sent to the device.
+        results:
+          type: object
+          description: Result returned by the device, when available.
 
     RebootRequest:
       type: object
@@ -2828,6 +2879,10 @@ paths:
         - Commands
       summary: Upgrade a device.
       operationId: UpgradeDeviceFirmware
+      description: >-
+        An online-only upgrade requires a direct WebSocket connection and is never queued.
+        An upgrade already pending for the same device takes priority.
+        The device's firmware signature policy applies to both modes.
       parameters:
         - in: path
           name: serialNumber
@@ -2841,13 +2896,61 @@ paths:
           required: false
       requestBody:
         description: Command details
+        required: true
         content:
           application/json:
             schema:
               $ref: '#/components/schemas/UpgradeRequest'
       responses:
         200:
-          $ref: '#/components/schemas/CommandInfo'
+          description: >-
+            For online-only upgrades, status is completed when the device acknowledges the command or
+            timedout when the acknowledgement window expires after a confirmed send. Both return errorCode 0,
+            the command UUID, and a positive executed timestamp for the send. Verify the firmware after the
+            device reconnects. A legacy upgrade may return pending for scheduled or offline dispatch.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UpgradeCommandResult'
+        400:
+          description: >-
+            The gateway returns ErrorCode 400 for an admission failure, such as invalid parameters,
+            a serial number mismatch, or a missing required firmware signature. For online-only requests,
+            ErrorDescription starts with '1029:' (OnlyWSSupported) in Kafka mode or with '1033:'
+            (DeviceNotConnected) if the device is offline or disconnects before the send is confirmed.
+            A busy device or a pending upgrade returns '1145:' (DeviceIsAlreadyBusy). If an upgrade is
+            pending, ErrorDescription includes its UUID. A device rejection or an invalid reply returns
+            a command result with status failed, a positive errorCode, and error details in errorText.
+            A positive error code from the device is preserved.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: object
+                    required:
+                      - ErrorCode
+                      - ErrorDescription
+                      - ErrorDetails
+                    properties:
+                      ErrorCode:
+                        type: integer
+                        enum: [400]
+                      ErrorDescription:
+                        type: string
+                        description: Gateway error number followed by a colon and a message.
+                      ErrorDetails:
+                        type: string
+                        description: HTTP request method.
+                  - allOf:
+                      - $ref: '#/components/schemas/UpgradeCommandResult'
+                      - type: object
+                        properties:
+                          status:
+                            type: string
+                            enum: [failed]
+                          errorCode:
+                            type: integer
+                            minimum: 1
         403:
           $ref: '#/components/responses/Unauthorized'
         404:
