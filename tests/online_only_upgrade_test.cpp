@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "Poco/Data/Session.h"
 #include "Poco/Event.h"
 #include "Poco/JSON/Parser.h"
 #include "Poco/TemporaryFile.h"
@@ -571,6 +572,35 @@ namespace {
 			  "late acknowledgement must leave the prior timeout intact");
 	}
 
+	void TestPersistenceFailurePreservesAck(Gateway &gateway, const std::string &dbPath) {
+		const std::string serial = "020000000103";
+		CreateDevice(serial);
+		auto connection = gateway.Connect(serial);
+		Poco::Data::Session sess("SQLite", dbPath);
+		sess << "CREATE TRIGGER fail_cmd_insert BEFORE INSERT ON CommandList "
+				"BEGIN SELECT RAISE(ABORT, 'simulated addcommand failure'); END;",
+			Poco::Data::Keywords::now;
+		struct TriggerCleanup {
+			Poco::Data::Session &Sess;
+			~TriggerCleanup() {
+				try {
+					Sess << "DROP TRIGGER IF EXISTS fail_cmd_insert;", Poco::Data::Keywords::now;
+				} catch (...) {
+				}
+			}
+		} cleanup{sess};
+
+		const auto response = Upgrade(serial, OnlineOnly);
+		const auto frame = connection->WaitForFrame();
+		Check(response.status == OK, "device acknowledgement must not become HTTP 500 on AddCommand failure");
+		Check(response.body->getValue<std::string>("status") == "completed" &&
+				  response.body->getValue<std::uint64_t>("errorCode") == 0 &&
+				  !response.body->getValue<std::string>("UUID").empty() &&
+				  response.body->getValue<std::uint64_t>("executed") >= frame.sent,
+			  "HTTP response must preserve the actual device acknowledgement");
+		Check(CommandHistory(serial).empty(), "simulated storage failure must leave command history empty");
+	}
+
 } // namespace
 
 int main() {
@@ -613,6 +643,7 @@ int main() {
 		TestRejectedAndInvalidReplies(gateway);
 		TestAcknowledgementPreservesHistory(gateway);
 		TestOverlappingRequests(gateway);
+		TestPersistenceFailurePreservesAck(gateway, directory.path() + "/test.db");
 		TestAcknowledgementTimeout(gateway);
 	} catch (const Poco::Exception &e) {
 		std::cerr << e.displayText() << '\n';

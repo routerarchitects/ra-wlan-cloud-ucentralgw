@@ -71,30 +71,48 @@ namespace OpenWifi::RESTAPI_RPC {
 						  [[maybe_unused]] Poco::Net::HTTPServerRequest &Request,
 						  [[maybe_unused]] Poco::Net::HTTPServerResponse &Response,
 						  RESTAPIHandler *Handler, OpenWifi::Storage::CommandExecutionType Status,
-						  [[maybe_unused]] Poco::Logger &Logger, DispatchPolicy Policy) {
-		if (StorageService()->AddCommand(Cmd.SerialNumber, Cmd, Status, Policy == DispatchPolicy::OnlineOnly)) {
-			Poco::JSON::Object RetObj;
-			Cmd.to_json(RetObj);
-			if (Handler == nullptr) {
-				// nothing to process/return
+						  Poco::Logger &Logger, DispatchPolicy Policy) {
+		const bool Persisted = StorageService()->AddCommand(
+			Cmd.SerialNumber, Cmd, Status, Policy == DispatchPolicy::OnlineOnly);
+		if (!Persisted) {
+			Logger.error(fmt::format("{}: Failed to persist {} command status in storage.",
+									 Cmd.UUID, StorageService()->to_string(Status)));
+			if (Status == Storage::CommandExecutionType::COMMAND_PENDING &&
+				Policy != DispatchPolicy::OnlineOnly) {
+				if (Handler != nullptr)
+					return Handler->ReturnStatus(Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR);
 				return;
 			}
-			Poco::Net::HTTPResponse::HTTPStatus cmd_status = Poco::Net::HTTPResponse::HTTP_OK;
-            if (Cmd.ErrorCode > 0) {
-				// command returned error
-				cmd_status = Poco::Net::HTTPResponse::HTTP_BAD_REQUEST;
-				if (Cmd.Command == uCentralProtocol::CONFIGURE) {
-					// special handling for configure command
-					if (!Handler->GetBoolParameter("strict", false)) {
-						// in non-strict mode return success for failed configure command
-						cmd_status = Poco::Net::HTTPResponse::HTTP_OK;
-					}
+			if (Cmd.Status.empty()) {
+				Cmd.Status = StorageService()->to_string(Status);
+			}
+			if (Cmd.Completed == 0 &&
+				(Status == Storage::CommandExecutionType::COMMAND_COMPLETED ||
+				 Status == Storage::CommandExecutionType::COMMAND_TIMEDOUT ||
+				 Status == Storage::CommandExecutionType::COMMAND_FAILED ||
+				 Status == Storage::CommandExecutionType::COMMAND_EXPIRED)) {
+				Cmd.Completed = Utils::Now();
+			}
+		}
+		if (Handler == nullptr) {
+			// nothing to process/return
+			return;
+		}
+		Poco::JSON::Object RetObj;
+		Cmd.to_json(RetObj);
+		Poco::Net::HTTPResponse::HTTPStatus cmd_status = Poco::Net::HTTPResponse::HTTP_OK;
+		if (Cmd.ErrorCode > 0) {
+			// command returned error
+			cmd_status = Poco::Net::HTTPResponse::HTTP_BAD_REQUEST;
+			if (Cmd.Command == uCentralProtocol::CONFIGURE) {
+				// special handling for configure command
+				if (!Handler->GetBoolParameter("strict", false)) {
+					// in non-strict mode return success for failed configure command
+					cmd_status = Poco::Net::HTTPResponse::HTTP_OK;
 				}
 			}
-			return Handler->ReturnObject(RetObj, cmd_status);
 		}
-		if (Handler != nullptr)
-			return Handler->ReturnStatus(Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR);
+		return Handler->ReturnObject(RetObj, cmd_status);
 	}
 
 	void WaitForCommand(uint64_t RPCID, APCommands::Commands Command, bool RetryLater,
