@@ -4,14 +4,24 @@
  * Portions copyright (c) Telecom Infra Project (TIP), BSD-3-Clause
  */
 
+#include <condition_variable>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <future>
 #include <iostream>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
+#include <vector>
 
+#include "Poco/Event.h"
 #include "Poco/JSON/Parser.h"
 #include "Poco/TemporaryFile.h"
+#include "Poco/Thread.h"
+#include "Poco/URI.h"
 
+#include "AP_KAFKA_Server.h"
 #include "AP_ServerProvider.h"
 #include "CommandManager.h"
 #include "Daemon.h"
@@ -23,7 +33,11 @@ using namespace OpenWifi;
 
 namespace {
 
-	const std::string Serial = "000000000089";
+	const std::string OnlineOnly = R"(,"onlineOnly":true)";
+	const std::string Ack = R"({"result":{"status":{"error":0,"text":"ok"}}})";
+	constexpr auto OK = Poco::Net::HTTPResponse::HTTP_OK;
+	constexpr auto BadRequest = Poco::Net::HTTPResponse::HTTP_BAD_REQUEST;
+	using namespace std::chrono_literals;
 
 	void Check(bool condition, const std::string &message) {
 		if (!condition) {
@@ -31,10 +45,25 @@ namespace {
 		}
 	}
 
+	Poco::JSON::Object::Ptr Parse(const std::string &json) {
+		Poco::JSON::Parser parser;
+		return parser.parse(json).extract<Poco::JSON::Object::Ptr>();
+	}
+
+	struct Frame {
+		Poco::JSON::Object::Ptr payload;
+		std::uint64_t sent;
+	};
+
 	class TestConnection : public AP_Connection {
 	  public:
-		TestConnection()
-			: AP_Connection(Poco::Logger::root(), nullptr, 89) {
+		enum class FirstSend { Confirm, Hold, Disconnect };
+
+		TestConnection(const std::string &serial, AP_Server &server, FirstSend action, std::string reply)
+			: AP_Connection(Poco::Logger::root(), nullptr, Utils::SerialNumberToInt(serial)),
+			  Server_(server), Action_(action), Reply_(std::move(reply)) {
+			SerialNumber_ = serial;
+			SerialNumberInt_ = Utils::SerialNumberToInt(serial);
 			State_.Connected = true;
 		}
 
@@ -44,89 +73,460 @@ namespace {
 		void ProcessIncomingFrame() override {}
 
 		bool Send(const std::string &payload, std::chrono::milliseconds) override {
-			sent = Utils::Now();
-			frames.push_back(payload);
+			const Frame frame{Parse(payload), Utils::Now()};
+			bool first;
+			{
+				std::lock_guard lock(Mutex_);
+				first = Frames_.empty();
+				Frames_.push_back(frame);
+			}
+			Ready_.notify_all();
+			if (first && Action_ == FirstSend::Disconnect) {
+				Disconnect();
+				return false;
+			}
+			if (first && Action_ == FirstSend::Hold && !Release_.tryWait(5000)) {
+				return false;
+			}
+			const auto &reply = first ? Reply_ : Ack;
+			if (!reply.empty()) {
+				Respond(frame, reply);
+			}
 			return true;
 		}
 
-		std::uint64_t sent = 0;
-		std::vector<std::string> frames;
+		void Respond(const Frame &frame, const std::string &payload = Ack) {
+			auto reply = Parse(payload);
+			reply->set("jsonrpc", "2.0");
+			reply->set("id", frame.payload->getValue<std::uint64_t>("id"));
+			ProcessJSONRPCResult(reply);
+		}
+
+		void Disconnect() { Server_.EndSession(State_.sessionId, SerialNumberInt_); }
+		void Release() { Release_.set(); }
+
+		Frame WaitForFrame(std::size_t index = 0) {
+			std::unique_lock lock(Mutex_);
+			Check(Ready_.wait_for(lock, 5s, [&] { return Frames_.size() > index; }),
+				  "device did not receive the expected frame for " + SerialNumber_);
+			return Frames_[index];
+		}
+
+		std::size_t FrameCount() {
+			std::lock_guard lock(Mutex_);
+			return Frames_.size();
+		}
+
+	  private:
+		AP_Server &Server_;
+		FirstSend Action_;
+		std::string Reply_;
+		std::mutex Mutex_;
+		std::condition_variable Ready_;
+		std::vector<Frame> Frames_;
+		Poco::Event Release_;
 	};
+
+	using Send = TestConnection::FirstSend;
+
+	class Worker : private Poco::Runnable {
+	  public:
+		explicit Worker(std::function<void()> callback)
+			: Work_(std::move(callback)), Result_(Work_.get_future()) {
+			Thread_.start(*this);
+		}
+
+		~Worker() override { Thread_.join(); }
+
+		void Finish() {
+			Thread_.join();
+			Result_.get();
+		}
+
+	  private:
+		void run() override { Work_(); }
+
+		std::packaged_task<void()> Work_;
+		std::future<void> Result_;
+		Poco::Thread Thread_;
+	};
+
+	class Gateway {
+	  public:
+		Gateway() {
+			Check(StorageService()->Start() == 0, "could not start SQLite storage");
+			Check(CommandManager()->Start() == 0, "could not start the command manager");
+		}
+
+		std::shared_ptr<TestConnection> Connect(const std::string &serial, Send action = Send::Confirm,
+												const std::string &reply = Ack) {
+			auto &server = *GetAPServer();
+			const auto id = Utils::SerialNumberToInt(serial);
+			auto connection = std::make_shared<TestConnection>(serial, server, action, reply);
+			Connections_.push_back(connection);
+			server.AddConnection(connection);
+			server.StartSession(id, id);
+			return connection;
+		}
+
+		~Gateway() {
+			CommandManager()->Stop();
+			for (const auto &connection : Connections_) {
+				connection->Disconnect();
+			}
+			StorageService()->Stop();
+		}
+
+	  private:
+		std::vector<std::shared_ptr<TestConnection>> Connections_;
+	};
+
+	class ScopedAPServer {
+	  public:
+		explicit ScopedAPServer(AP_Server *server) : Previous_(GetAPServer()) {
+			AP_ServerProvider::Register(server);
+		}
+		~ScopedAPServer() { AP_ServerProvider::Register(Previous_); }
+
+	  private:
+		AP_Server *Previous_;
+	};
+
+	void CreateDevice(const std::string &serial, bool requiresSignature = false) {
+		GWObjects::Device device;
+		device.SerialNumber = serial;
+		device.Configuration = R"({"uuid":1})";
+		device.restrictionDetails.upgrade = requiresSignature;
+		device.restrictionDetails.key_info.vendor = "unknown-test-vendor";
+		Check(StorageService()->CreateDevice(device), "could not create test device " + serial);
+	}
 
 	struct HttpResponse {
 		Poco::Net::HTTPResponse::HTTPStatus status;
 		Poco::JSON::Object::Ptr body;
 	};
 
-	HttpResponse Upgrade(const std::string &options) {
-		const auto body = R"({"serialNumber":")" + Serial +
-						  R"(","uri":"https://example.test/firmware.bin")" + options + "}";
+	HttpResponse Post(const std::string &serial, const std::string &command,
+					  const std::string &options, const std::string &query = "") {
+		const auto body = R"({"serialNumber":")" + serial + '"' + options + '}';
 		Test::MockHTTPServerResponse response;
 		Test::MockHTTPServerRequest request(response, body);
 		request.setMethod(Poco::Net::HTTPRequest::HTTP_POST);
-		request.setURI("/api/v1/device/" + Serial + "/upgrade");
+		request.setURI("/api/v1/device/" + serial + "/" + command + query);
 		request.setContentType("application/json");
 		request.setContentLength(body.size());
 		request.set("X-API-KEY", Daemon()->Hash());
 		request.set("X-INTERNAL-NAME", "mango-fms");
 
 		RESTAPIHandler::BindingMap bindings;
-		Check(RESTAPIHandler::ParseBindings(request.getURI(), RESTAPI_device_commandHandler::PathName(), bindings),
+		const auto path = Poco::URI(request.getURI()).getPath();
+		Check(RESTAPIHandler::ParseBindings(path, RESTAPI_device_commandHandler::PathName(), bindings),
 			  "request must match the device command route");
 		RESTAPI_GenericServerAccounting accounting;
 		RESTAPI_device_commandHandler handler(bindings, Poco::Logger::root(), accounting, 1, true);
 		handler.handleRequest(request, response);
 
-		Poco::JSON::Parser parser;
-		return {response.getStatus(), parser.parse(response.Body()).extract<Poco::JSON::Object::Ptr>()};
+		const auto payload = response.Body();
+		Check(!payload.empty(), command + " for " + serial + " returned an empty HTTP " +
+									std::to_string(response.getStatus()) + " response");
+		return {response.getStatus(), Parse(payload)};
 	}
 
-	std::vector<GWObjects::CommandDetails> CommandHistory() {
-		auto serial = Serial;
+	HttpResponse Upgrade(const std::string &serial, const std::string &options = "",
+						 const std::string &query = "") {
+		return Post(serial, "upgrade", R"(,"uri":"https://example.test/firmware.bin")" + options, query);
+	}
+
+	std::vector<GWObjects::CommandDetails> CommandHistory(std::string serial) {
 		std::vector<GWObjects::CommandDetails> commands;
 		Check(StorageService()->GetCommands(serial, 0, 0, 0, 100, commands),
 			  "could not read command history");
 		return commands;
 	}
 
-	void TestOfflineUpgrade() {
-		auto response = Upgrade(R"(,"onlineOnly":true)");
-		Check(response.status == Poco::Net::HTTPResponse::HTTP_BAD_REQUEST,
-			  "online-only upgrade for an offline device must return HTTP 400");
+	std::string ExpectGatewayError(const HttpResponse &response, int code) {
+		Check(response.status == BadRequest, "gateway error must return HTTP 400");
+		const auto description = response.body->getValue<std::string>("ErrorDescription");
 		Check(response.body->getValue<int>("ErrorCode") == 400 &&
-				  response.body->getValue<std::string>("ErrorDescription").starts_with("1033:"),
-			  "offline error must identify DeviceNotConnected");
-		Check(CommandHistory().empty(), "offline upgrade must leave command history empty");
+				  description.starts_with(std::to_string(code) + ':'),
+			  "expected gateway error " + std::to_string(code) + ", received " + description);
+		return description;
 	}
 
-	void TestAcknowledgementTimeout() {
-		auto connection = std::make_shared<TestConnection>();
-		auto server = GetAPServer();
-		auto serial = Utils::SerialNumberToInt(Serial);
-		server->AddConnection(connection);
-		server->StartSession(89, serial);
+	GWObjects::CommandDetails CommandRecord(const std::string &uuid) {
+		GWObjects::CommandDetails command;
+		Check(!uuid.empty() && StorageService()->GetCommand(uuid, command),
+			  "command history must contain UUID " + uuid);
+		return command;
+	}
 
-		auto response = Upgrade(R"(,"onlineOnly":true,"when":0)");
-		Check(response.status == Poco::Net::HTTPResponse::HTTP_OK,
-			  "confirmed send without a reply must return HTTP 200");
-		Check(response.body->getValue<std::string>("status") == "timedout" &&
-				  response.body->getValue<int>("errorCode") == 0,
-			  "timeout must be distinct from a device failure");
-		Check(connection->frames.size() == 1, "the device must receive exactly one command");
-		Poco::JSON::Parser parser;
-		auto frame = parser.parse(connection->frames.front()).extract<Poco::JSON::Object::Ptr>();
-		Check(frame->getValue<std::string>("method") == "upgrade", "device must receive an upgrade");
+	void WaitForCommandStatus(const std::string &uuid, const std::string &status) {
+		const auto deadline = std::chrono::steady_clock::now() + 5s;
+		while (CommandRecord(uuid).Status != status) {
+			Check(std::chrono::steady_clock::now() < deadline,
+				  "command " + uuid + " did not reach status " + status);
+			Poco::Thread::sleep(10);
+		}
+	}
 
+	std::string When(std::uint64_t when) { return R"(,"when":)" + std::to_string(when); }
+
+	std::string ExpectPending(const HttpResponse &response, std::uint64_t when) {
+		Check(response.status == OK && response.body->getValue<std::string>("status") == "pending",
+			  "legacy request must return a pending command");
 		const auto uuid = response.body->getValue<std::string>("UUID");
+		const auto record = CommandRecord(uuid);
+		Check(record.Status == "pending" && record.RunAt == when && record.Executed == 0 &&
+				  record.Completed == 0,
+			  "legacy pending command must retain its schedule");
+		return uuid;
+	}
+
+	GWObjects::CommandDetails ExpectUpgradeResult(const HttpResponse &response, const Frame &frame,
+												 const std::string &status,
+												 std::optional<std::uint64_t> expectedCode = 0,
+												 const std::string &expectedText = "") {
+		const bool failed = status == "failed";
+		Check(response.status == (failed ? BadRequest : OK),
+			  "unexpected HTTP status for " + status + " upgrade");
+		const auto errorCode = response.body->getValue<std::uint64_t>("errorCode");
+		Check(response.body->getValue<std::string>("status") == status &&
+				  (expectedCode ? errorCode == *expectedCode : errorCode > 0),
+			  "upgrade response must report " + status + " and its error code");
+		const auto errorText = failed ? response.body->getValue<std::string>("errorText") : "";
+		if (failed) {
+			Check(!errorText.empty() && (expectedText.empty() || errorText == expectedText),
+				  "upgrade response must include the error details");
+		}
+		Check(frame.payload->getValue<std::string>("method") == "upgrade" &&
+				  frame.payload->getObject("params")->getValue<std::string>("uri") ==
+					  "https://example.test/firmware.bin",
+			  "device must receive the requested upgrade");
 		const auto executed = response.body->getValue<std::uint64_t>("executed");
-		Check(!uuid.empty() && executed >= connection->sent && executed <= connection->sent + 1,
-			  "response must identify the command and the confirmed send time");
-		const auto history = CommandHistory();
+		const auto completed = response.body->getValue<std::uint64_t>("completed");
+		Check(executed >= frame.sent && executed <= frame.sent + 1 && completed >= executed,
+			  "upgrade must report its confirmed send and completion timestamps");
+		const auto record = CommandRecord(response.body->getValue<std::string>("UUID"));
+		Check(record.Status == status && record.ErrorCode == errorCode && record.Executed == executed &&
+				  record.Completed == completed && record.RunAt == 0,
+			  "history must match the terminal upgrade response");
+		if (failed) {
+			Check(record.ErrorText == errorText, "history must retain the error details");
+		}
+		return record;
+	}
+
+	void TestOfflineAndLegacyQueue() {
+		const std::string serial = "020000000089";
+		CreateDevice(serial);
+		ExpectGatewayError(Upgrade(serial, OnlineOnly), 1033);
+		Check(CommandHistory(serial).empty(), "offline online-only upgrade must leave no record");
+		ExpectPending(Upgrade(serial, R"(,"onlineOnly":false)"), 0);
+		Check(CommandHistory(serial).size() == 1, "offline legacy upgrade must enter the queue");
+	}
+
+	void TestPendingUpgradeTakesPriority(Gateway &gateway) {
+		const std::string serial = "020000000090";
+		CreateDevice(serial);
+		auto connection = gateway.Connect(serial);
+		const auto scheduled = Utils::Now() + 3600;
+		const auto uuid = ExpectPending(Upgrade(serial, When(scheduled)), scheduled);
+		const auto description = ExpectGatewayError(Upgrade(serial, OnlineOnly), 1145);
+		Check(description.find(uuid) != std::string::npos, "busy error must include the pending UUID");
+		const auto history = CommandHistory(serial);
 		Check(history.size() == 1 && history.front().UUID == uuid &&
-				  history.front().Status == "timedout" && history.front().Executed == executed &&
-				  history.front().ErrorCode == 0 && history.front().Completed >= executed,
-			  "only the terminal timeout must be recorded");
-		server->EndSession(89, serial);
+				  history.front().RunAt == scheduled && history.front().Status == "pending" &&
+				  connection->FrameCount() == 0,
+			  "online-only request must preserve the scheduled upgrade without sending a frame");
+	}
+
+	void TestInvalidOptions(Gateway &gateway) {
+		const std::string serial = "020000000091";
+		CreateDevice(serial);
+		auto connection = gateway.Connect(serial);
+		for (const auto *options : {R"(,"onlineOnly":"true")", R"(,"onlineOnly":1)",
+									R"(,"onlineOnly":null)", R"(,"onlineOnly":true,"when":1)"}) {
+			ExpectGatewayError(Upgrade(serial, options), 1018);
+		}
+		Check(connection->FrameCount() == 0 && CommandHistory(serial).empty(),
+			  "invalid online-only requests must send no frame and leave no record");
+	}
+
+	void TestKafkaRejection(Gateway &gateway) {
+		const std::string serial = "020000000092";
+		CreateDevice(serial);
+		ScopedAPServer useKafka(AP_KAFKA_Server());
+		auto connection = gateway.Connect(serial);
+		ExpectGatewayError(Upgrade(serial, OnlineOnly), 1029);
+		Check(connection->FrameCount() == 0 && CommandHistory(serial).empty(),
+			  "Kafka rejection must send no frame and leave no record");
+	}
+
+	void TestSignatureRequirement(Gateway &gateway) {
+		const std::string serial = "020000000093";
+		CreateDevice(serial, true);
+		auto connection = gateway.Connect(serial);
+		ExpectGatewayError(Upgrade(serial, OnlineOnly), 1146);
+		Check(connection->FrameCount() == 0 && CommandHistory(serial).empty(),
+			  "missing required signature must prevent dispatch and leave no record");
+
+		const auto response = Upgrade(serial, OnlineOnly, "?FWsignature=test-signature");
+		const auto frame = connection->WaitForFrame();
+		ExpectUpgradeResult(response, frame, "completed");
+		Check(frame.payload->getObject("params")->getValue<std::string>("signature") == "test-signature",
+			  "signed upgrade must deliver the provided signature to the device");
+	}
+
+	void TestDisconnectDuringSend(Gateway &gateway) {
+		const std::string serial = "020000000094";
+		CreateDevice(serial);
+		auto disconnected = gateway.Connect(serial, Send::Disconnect);
+		ExpectGatewayError(Upgrade(serial, OnlineOnly), 1033);
+		Check(disconnected->FrameCount() == 1 && CommandHistory(serial).empty(),
+			  "failed send must leave no record");
+
+		auto reconnected = gateway.Connect(serial);
+		const auto response = Upgrade(serial, OnlineOnly);
+		ExpectUpgradeResult(response, reconnected->WaitForFrame(), "completed");
+		Check(CommandHistory(serial).size() == 1, "only the successful retry must be recorded");
+	}
+
+	void TestBusyWithAnotherCommand(Gateway &gateway) {
+		const std::string serial = "020000000095";
+		CreateDevice(serial);
+		auto connection = gateway.Connect(serial, Send::Confirm, "");
+		HttpResponse reboot;
+		Worker request([&] { reboot = Post(serial, "reboot", ""); });
+		const auto frame = connection->WaitForFrame();
+		const auto response = Upgrade(serial, OnlineOnly);
+		connection->Respond(frame);
+		request.Finish();
+
+		ExpectGatewayError(response, 1145);
+		Check(frame.payload->getValue<std::string>("method") == "reboot" &&
+				  reboot.status == OK && connection->FrameCount() == 1 &&
+				  CommandHistory(serial).size() == 1,
+			  "upgrade must leave the active reboot as the only frame and history entry");
+	}
+
+	void TestRejectedAndInvalidReplies(Gateway &gateway) {
+		struct ReplyCase {
+			const char *serial;
+			const char *reply;
+			std::optional<std::uint64_t> code;
+			const char *details;
+		};
+		for (const auto &test : {
+				 ReplyCase{"020000000096", R"({"result":{"status":{"error":73,"text":"rejected"}}})",
+						   73, "rejected"},
+				 ReplyCase{"020000000097", R"({"error":{"code":71,"message":"RPC rejected"}})",
+						   71, "RPC rejected"},
+				 ReplyCase{"020000000098", R"({"result":{"status":{}}})", std::nullopt, ""}}) {
+			CreateDevice(test.serial);
+			auto connection = gateway.Connect(test.serial, Send::Confirm, test.reply);
+			const auto response = Upgrade(test.serial, OnlineOnly);
+			ExpectUpgradeResult(response, connection->WaitForFrame(), "failed", test.code, test.details);
+			Check(connection->FrameCount() == 1 && CommandHistory(test.serial).size() == 1,
+				  "failed upgrade must record only its terminal result");
+		}
+	}
+
+	void TestAcknowledgementPreservesHistory(Gateway &gateway) {
+		const std::string serial = "020000000099";
+		CreateDevice(serial);
+		auto connection = gateway.Connect(serial);
+		GWObjects::CommandDetails legacy;
+		// An executed upgrade is still in history and is ineligible for scheduling.
+		legacy.UUID = "556d551c-1bf0-4b61-a854-7d2ac07f0089";
+		legacy.SerialNumber = serial;
+		legacy.Command = "upgrade";
+		Check(StorageService()->AddCommand(legacy.SerialNumber, legacy,
+										   Storage::CommandExecutionType::COMMAND_EXECUTED),
+			  "could not seed an executed legacy upgrade");
+
+		const auto response = Upgrade(serial, OnlineOnly + When(0));
+		ExpectUpgradeResult(response, connection->WaitForFrame(), "completed");
+		const auto prior = CommandRecord(legacy.UUID);
+		Check(prior.Status == "executed" && prior.Executed == legacy.Executed && prior.Completed == 0 &&
+				  CommandHistory(serial).size() == 2 && connection->FrameCount() == 1,
+			  "acknowledged upgrade must preserve the earlier legacy upgrade");
+	}
+
+	void TestOverlappingRequests(Gateway &gateway) {
+		const std::string serial = "020000000100";
+		CreateDevice(serial);
+		auto connection = gateway.Connect(serial, Send::Confirm, "");
+		HttpResponse first;
+		Worker request([&] { first = Upgrade(serial, OnlineOnly); });
+		const auto frame = connection->WaitForFrame();
+		const auto online = Upgrade(serial, OnlineOnly);
+		const auto legacy = Upgrade(serial, When(Utils::Now() + 3600));
+		const auto historyWhileWaiting = CommandHistory(serial);
+		connection->Respond(frame);
+		request.Finish();
+
+		ExpectGatewayError(online, 1145);
+		ExpectGatewayError(legacy, 1145);
+		Check(connection->FrameCount() == 1 && historyWhileWaiting.empty(),
+			  "overlapping requests must not dispatch or create pending commands");
+		ExpectUpgradeResult(first, frame, "completed");
+
+		const auto next = Upgrade(serial, OnlineOnly);
+		ExpectUpgradeResult(next, connection->WaitForFrame(1), "completed");
+		Check(CommandHistory(serial).size() == 2, "both acknowledged commands must be recorded");
+	}
+
+	void TestSchedulerOverlap(Gateway &gateway) {
+		const std::string serial = "020000000101";
+		CreateDevice(serial);
+		const auto uuid = ExpectPending(Upgrade(serial), 0);
+		auto connection = gateway.Connect(serial, Send::Hold, "");
+		Worker scheduler([] {
+			Poco::Timer timer;
+			CommandManager()->onCommandRunnerTimer(timer);
+		});
+		const auto frame = connection->WaitForFrame();
+		const auto response = Upgrade(serial, OnlineOnly);
+		const auto historyWhileSending = CommandHistory(serial);
+		connection->Release();
+		scheduler.Finish();
+		// The scheduler records the send before its device reply completes the legacy upgrade.
+		WaitForCommandStatus(uuid, "executed");
+		connection->Respond(frame);
+
+		ExpectGatewayError(response, 1145);
+		Check(connection->FrameCount() == 1 && historyWhileSending.size() == 1 &&
+				  historyWhileSending.front().UUID == uuid && historyWhileSending.front().Status == "pending",
+			  "the scheduler must send only the pending legacy upgrade during overlap");
+		WaitForCommandStatus(uuid, "completed");
+		const auto next = Upgrade(serial, OnlineOnly);
+		ExpectUpgradeResult(next, connection->WaitForFrame(1), "completed");
+		Check(CommandHistory(serial).size() == 2,
+			  "scheduler overlap must preserve both upgrade outcomes");
+	}
+
+	void TestAcknowledgementTimeout(Gateway &gateway) {
+		const std::string serial = "020000000102";
+		CreateDevice(serial);
+		auto connection = gateway.Connect(serial, Send::Confirm, "");
+		HttpResponse response;
+		Worker request([&] { response = Upgrade(serial, OnlineOnly + When(0)); });
+		const auto frame = connection->WaitForFrame();
+		Check(CommandHistory(serial).empty(),
+			  "sent upgrade must not enter the queue while awaiting acknowledgement");
+		request.Finish();
+
+		const auto timedOut = ExpectUpgradeResult(response, frame, "timedout");
+		Check(timedOut.Completed >= timedOut.Executed + 29 && connection->FrameCount() == 1 &&
+				  CommandHistory(serial).size() == 1,
+			  "timeout must preserve the initial send time with a single terminal record");
+		connection->Respond(frame);
+		const auto next = Upgrade(serial, OnlineOnly);
+		ExpectUpgradeResult(next, connection->WaitForFrame(1), "completed");
+		const auto prior = CommandRecord(timedOut.UUID);
+		Check(prior.Status == "timedout" && prior.Executed == timedOut.Executed &&
+				  prior.Completed == timedOut.Completed && CommandHistory(serial).size() == 2,
+			  "late acknowledgement must leave the prior timeout intact");
 	}
 
 } // namespace
@@ -153,16 +553,25 @@ int main() {
 		app->handleConfig("file", config);
 		app->StartEverything(*app);
 
-		Check(StorageService()->Start() == 0, "could not start SQLite storage");
-		GWObjects::Device device;
-		device.SerialNumber = Serial;
-		device.Configuration = R"({"uuid":1})";
-		Check(StorageService()->CreateDevice(device), "could not create test device");
+		Gateway gateway;
+		const auto deadline = std::chrono::steady_clock::now() + 5s;
+		while (!CommandManager()->Running()) {
+			Check(std::chrono::steady_clock::now() < deadline, "command manager did not start");
+			Poco::Thread::sleep(10);
+		}
 
-		TestOfflineUpgrade();
-		TestAcknowledgementTimeout();
-
-		StorageService()->Stop();
+		TestSchedulerOverlap(gateway);
+		TestOfflineAndLegacyQueue();
+		TestPendingUpgradeTakesPriority(gateway);
+		TestInvalidOptions(gateway);
+		TestKafkaRejection(gateway);
+		TestSignatureRequirement(gateway);
+		TestDisconnectDuringSend(gateway);
+		TestBusyWithAnotherCommand(gateway);
+		TestRejectedAndInvalidReplies(gateway);
+		TestAcknowledgementPreservesHistory(gateway);
+		TestOverlappingRequests(gateway);
+		TestAcknowledgementTimeout(gateway);
 	} catch (const Poco::Exception &e) {
 		std::cerr << e.displayText() << '\n';
 		return 1;
