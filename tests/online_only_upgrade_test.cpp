@@ -599,6 +599,64 @@ namespace {
 				  response.body->getValue<std::uint64_t>("executed") >= frame.sent,
 			  "HTTP response must preserve the actual device acknowledgement");
 		Check(CommandHistory(serial).empty(), "simulated storage failure must leave command history empty");
+
+		const std::string rejectedSerial = "020000000104";
+		CreateDevice(rejectedSerial);
+		auto rejectedConn = gateway.Connect(
+			rejectedSerial, Send::Confirm, R"({"result":{"status":{"error":7,"text":"bad image"}}})");
+		const auto rejectedResp = Upgrade(rejectedSerial, OnlineOnly);
+		const auto rejectedFrame = rejectedConn->WaitForFrame();
+		Check(rejectedResp.status == BadRequest &&
+				  rejectedResp.body->getValue<std::string>("status") == "failed" &&
+				  rejectedResp.body->getValue<std::uint64_t>("errorCode") == 7 &&
+				  rejectedResp.body->getValue<std::string>("errorText") == "bad image" &&
+				  !rejectedResp.body->getValue<std::string>("UUID").empty() &&
+				  rejectedResp.body->getValue<std::uint64_t>("executed") >= rejectedFrame.sent,
+			  "device rejection must preserve HTTP 400 and error payload on AddCommand failure");
+
+		const std::string timedOutSerial = "020000000105";
+		CreateDevice(timedOutSerial);
+		auto timedOutConn = gateway.Connect(timedOutSerial, Send::Confirm, "");
+		const auto timedOutResp = Upgrade(timedOutSerial, OnlineOnly);
+		const auto timedOutFrame = timedOutConn->WaitForFrame();
+		Check(timedOutResp.status == OK &&
+				  timedOutResp.body->getValue<std::string>("status") == "timedout" &&
+				  timedOutResp.body->getValue<std::uint64_t>("errorCode") == 0 &&
+				  !timedOutResp.body->getValue<std::string>("UUID").empty() &&
+				  timedOutResp.body->getValue<std::uint64_t>("executed") >= timedOutFrame.sent,
+			  "acknowledgement timeout must preserve HTTP 200 timedout payload on AddCommand failure");
+
+		const std::string legacySerial = "020000000106";
+		CreateDevice(legacySerial);
+		const std::string legacyBody =
+			R"({"serialNumber":")" + legacySerial + R"(","uri":"https://example.test/firmware.bin"})";
+		Test::MockHTTPServerResponse legacyRawResp;
+		Test::MockHTTPServerRequest legacyRawReq(legacyRawResp, legacyBody);
+		legacyRawReq.setMethod(Poco::Net::HTTPRequest::HTTP_POST);
+		legacyRawReq.setURI("/api/v1/device/" + legacySerial + "/upgrade");
+		legacyRawReq.setContentType("application/json");
+		legacyRawReq.setContentLength(legacyBody.size());
+		legacyRawReq.set("X-API-KEY", Daemon()->Hash());
+		legacyRawReq.set("X-INTERNAL-NAME", "mango-fms");
+		RESTAPIHandler::BindingMap legacyBindings;
+		Check(RESTAPIHandler::ParseBindings(
+				  Poco::URI(legacyRawReq.getURI()).getPath(), RESTAPI_device_commandHandler::PathName(), legacyBindings),
+			  "legacy request must match device command route");
+		RESTAPI_GenericServerAccounting legacyAccounting;
+		RESTAPI_device_commandHandler legacyHandler(legacyBindings, Poco::Logger::root(), legacyAccounting, 1, true);
+		struct LegacyRunner : Poco::Runnable {
+			RESTAPI_device_commandHandler &H;
+			Test::MockHTTPServerRequest &Req;
+			Test::MockHTTPServerResponse &Res;
+			LegacyRunner(RESTAPI_device_commandHandler &h, Test::MockHTTPServerRequest &q, Test::MockHTTPServerResponse &s)
+				: H(h), Req(q), Res(s) {}
+			void run() override { H.handleRequest(Req, Res); }
+		} legacyRunner(legacyHandler, legacyRawReq, legacyRawResp);
+		Poco::Thread legacyThread("test-legacy-500");
+		legacyThread.start(legacyRunner);
+		legacyThread.join();
+		Check(legacyRawResp.getStatus() == Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR,
+			  "legacy command persistence failure must still return HTTP 500");
 	}
 
 } // namespace

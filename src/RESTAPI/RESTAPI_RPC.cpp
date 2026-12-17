@@ -77,8 +77,7 @@ namespace OpenWifi::RESTAPI_RPC {
 		if (!Persisted) {
 			Logger.error(fmt::format("{}: Failed to persist {} command status in storage.",
 									 Cmd.UUID, StorageService()->to_string(Status)));
-			if (Status == Storage::CommandExecutionType::COMMAND_PENDING &&
-				Policy != DispatchPolicy::OnlineOnly) {
+			if (Policy != DispatchPolicy::OnlineOnly) {
 				if (Handler != nullptr)
 					return Handler->ReturnStatus(Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR);
 				return;
