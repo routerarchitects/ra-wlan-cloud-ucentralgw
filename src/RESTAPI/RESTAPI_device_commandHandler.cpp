@@ -1083,8 +1083,16 @@ namespace OpenWifi {
 
 			const auto Policy = OnlineOnly ? RESTAPI_RPC::DispatchPolicy::OnlineOnly
 										   : RESTAPI_RPC::DispatchPolicy::Standard;
+			auto EffectiveTimeout = timeout;
+			if (OnlineOnly) {
+				auto TimeoutSec = MicroServiceConfigGetInt("upgrade.onlineonly.timeout", 150);
+				if (TimeoutSec <= 0) {
+					TimeoutSec = 150;
+				}
+				EffectiveTimeout = std::chrono::milliseconds(TimeoutSec * 1000);
+			}
 			return RESTAPI_RPC::WaitForCommand(CMD_RPC, APCommands::Commands::upgrade, true, Cmd,
-											   Params, *Request, *Response, timeout, nullptr, this,
+											   Params, *Request, *Response, EffectiveTimeout, nullptr, this,
 											   Logger_, false, Policy);
 		}
 		BadRequest(RESTAPI::Errors::MissingOrInvalidParameters);
