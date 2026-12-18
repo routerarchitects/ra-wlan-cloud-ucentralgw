@@ -240,8 +240,9 @@ namespace OpenWifi {
 		bool CommandCompleted(std::string &UUID, Poco::JSON::Object::Ptr ReturnVars,
 							  const std::chrono::duration<double, std::milli> &execution_time,
 							  bool FullCommand);
-		bool AttachFileDataToCommand(std::string &UUID, const std::stringstream &s,
-									 const std::string &Type);
+		bool AttachFileDataToCommand(const std::string &UUID, const std::stringstream &s,
+									 const std::string &Type, const std::string &SerialNumber = "",
+									 const std::string &Command = "", bool Deferred = false);
 		bool CancelWaitFile(std::string &UUID, std::string &ErrorText);
 		bool GetAttachedFileContent(std::string &UUID, const std::string &SerialNumber,
 									std::string &FileContent, std::string &Type, int& WaitingForFile);
@@ -256,7 +257,7 @@ namespace OpenWifi {
 		void RemovedExpiredCommands();
 		void RemoveTimedOutCommands();
 
-		bool RemoveOldCommands(std::string &SerialNumber, std::string &Command);
+		bool RemoveOldCommands(std::string &SerialNumber, std::string &Command, std::string &UUID);
 
 		bool AddBlackListDevices(std::vector<GWObjects::BlackListedDevice> &Devices);
 		bool AddBlackListDevice(GWObjects::BlackListedDevice &Device);
@@ -283,6 +284,8 @@ namespace OpenWifi {
 		bool SetDeviceLastRecordedContact(std::string & SerialNumber, std::uint64_t lastRecordedContact);
 		bool SetDeviceLastRecordedContact(Poco::Data::Session & Session, std::string & SerialNumber, std::uint64_t lastRecordedContact);
 
+		bool UpdateExistingCommand(std::string &SerialNumber, GWObjects::CommandDetails &Command,
+								   const GWObjects::CommandDetails &ExistingCmd, uint64_t Now);
 		int Create_Tables();
 		int Create_Statistics();
 		int Create_Devices();
