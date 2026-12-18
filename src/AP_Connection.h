@@ -120,6 +120,7 @@ namespace OpenWifi {
 		AP_Connection(Poco::Logger &L, std::shared_ptr<LockedDbSession> session,
 					  uint64_t connection_id);
 
+		void ProcessWebSocketPayload(const std::string &Payload);
 		bool StartTelemetry(uint64_t RPCID, const std::vector<std::string> &TelemetryTypes);
 		bool StopTelemetry(uint64_t RPCID);
 		void UpdateCounts();

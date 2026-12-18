@@ -182,6 +182,9 @@ namespace OpenWifi::RESTAPI_RPC {
 		Logger.information(fmt::format("{},{}: Command sent.", Cmd.UUID, RPCID));
 		std::future<CommandManager::objtype_t> rpc_future(rpc_endpoint->get_future());
 		auto rpc_result = rpc_future.wait_for(WaitTimeInMs);
+		if (OnlineOnly) {
+			CommandManager()->RemoveOnlineOnlyReply(RPCID);
+		}
 		if (rpc_result == std::future_status::ready) {
 			std::chrono::duration<double, std::milli> rpc_execution_time =
 				std::chrono::high_resolution_clock::now() - rpc_submitted;
@@ -305,11 +308,11 @@ namespace OpenWifi::RESTAPI_RPC {
 				fmt::format("{},{}: Completed in {:.3f}ms.", Cmd.UUID, RPCID, Cmd.executionTime));
 			return;
 		}
-		CommandManager()->RemovePendingCommand(RPCID);
 		if (OnlineOnly) {
 			return SetCommandStatus(Cmd, Request, Response, Handler,
 									Storage::CommandExecutionType::COMMAND_TIMEDOUT, Logger, Policy);
 		}
+		CommandManager()->RemovePendingCommand(RPCID);
 		if (RetryLater) {
 			Logger.information(fmt::format("{},{}: Pending completion.", Cmd.UUID, RPCID));
 			SetCommandStatus(Cmd, Request, Response, Handler,

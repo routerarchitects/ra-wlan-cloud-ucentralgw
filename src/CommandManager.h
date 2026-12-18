@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+ * Copyright (c) 2025 Infernet Systems Pvt Ltd
+ * Portions copyright (c) Telecom Infra Project (TIP), BSD-3-Clause
+ */
+
 //
 //	License type: BSD 3-Clause License
 //	License copy: https://github.com/Telecominfraproject/wlan-cloud-ucentralgw/blob/master/LICENSE
@@ -87,7 +93,6 @@ namespace OpenWifi {
 				std::chrono::high_resolution_clock::now();
 			std::shared_ptr<promise_type_t> rpc_entry;
 			bool Deferred = false;
-			bool OnlineOnly = false;
 		};
 
 		struct RPCResponse {
@@ -164,13 +169,14 @@ namespace OpenWifi {
 
 		bool CommandRunningForDevice(std::uint64_t SerialNumber, std::string &UUID,
 									 APCommands::Commands &Command);
-		bool IsOnlineOnlyReply(std::uint64_t SerialNumber, const Poco::Dynamic::Var &ID) const;
+		bool CompleteOnlineOnlyReply(std::uint64_t SerialNumber, const objtype_t &Reply);
+		void RemoveOnlineOnlyReply(std::uint64_t ID);
 
 		inline void ClearQueue(std::uint64_t SerialNumber) {
 			std::lock_guard Lock(LocalMutex_);
 			for (auto Request = OutStandingRequests_.begin();
 				 Request != OutStandingRequests_.end();) {
-				if (Request->second.SerialNumber == SerialNumber && !Request->second.OnlineOnly)
+				if (Request->second.SerialNumber == SerialNumber)
 					Request = OutStandingRequests_.erase(Request);
 				else
 					++Request;
@@ -193,12 +199,21 @@ namespace OpenWifi {
 		bool FireAndForget(const std::string &SerialNumber, const std::string &Method,
 						   const Poco::JSON::Object &Params);
 	  private:
+		struct OnlineOnlyReply {
+			std::uint64_t SerialNumber;
+			std::shared_ptr<promise_type_t> Promise;
+			bool Received = false;
+		};
+
 		mutable std::mutex LocalMutex_;
 		std::atomic_bool Running_ = false;
 		Poco::Thread ManagerThread;
 		std::atomic_uint64_t Id_ = 3; //	do not start @1. We ignore ID=1 & 0 is illegal..
 		std::map<std::uint64_t, CommandInfo> OutStandingRequests_;
 		std::map<std::uint64_t, std::string> UpgradeReservations_;
+		// The HTTP waiter owns these entries and their acknowledgement deadline.
+		std::mutex OnlineOnlyMutex_;
+		std::map<std::uint64_t, OnlineOnlyReply> OnlineOnlyReplies_;
 		Poco::Timer JanitorTimer_;
 		std::unique_ptr<Poco::TimerCallback<CommandManager>> JanitorCallback_;
 		Poco::Timer CommandRunnerTimer_;

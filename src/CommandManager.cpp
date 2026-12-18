@@ -77,10 +77,8 @@ namespace OpenWifi {
 									CompleteConfigureCommand(RPC->second, Payload,
 															 rpc_execution_time);
 								} else {
-									if (!RPC->second.OnlineOnly) {
-										StorageService()->CommandCompleted(RPC->second.UUID, Payload,
+									StorageService()->CommandCompleted(RPC->second.UUID, Payload,
 																	   rpc_execution_time, true);
-									}
 									if (RPC->second.rpc_entry) {
 										TmpRpcEntry = RPC->second.rpc_entry;
 									}
@@ -343,15 +341,26 @@ namespace OpenWifi {
 		return FindRunningCommand(SerialNumber, UUID, Command);
 	}
 
-	bool CommandManager::IsOnlineOnlyReply(std::uint64_t SerialNumber,
-										 const Poco::Dynamic::Var &ID) const {
+	bool CommandManager::CompleteOnlineOnlyReply(std::uint64_t SerialNumber, const objtype_t &Reply) {
+		const auto ID = Reply->get(uCentralProtocol::ID);
 		if (!ID.isInteger() || ID.isBoolean() || (ID.isSigned() && ID.convert<std::int64_t>() < 0)) {
 			return false;
 		}
-		std::lock_guard Lock(LocalMutex_);
-		auto Request = OutStandingRequests_.find(ID.convert<std::uint64_t>());
-		return Request != OutStandingRequests_.end() && Request->second.SerialNumber == SerialNumber &&
-			   Request->second.OnlineOnly;
+		std::lock_guard Lock(OnlineOnlyMutex_);
+		auto Request = OnlineOnlyReplies_.find(ID.convert<std::uint64_t>());
+		if (Request == OnlineOnlyReplies_.end() || Request->second.SerialNumber != SerialNumber) {
+			return false;
+		}
+		if (!Request->second.Received) {
+			Request->second.Promise->set_value(Reply);
+			Request->second.Received = true;
+		}
+		return true;
+	}
+
+	void CommandManager::RemoveOnlineOnlyReply(std::uint64_t ID) {
+		std::lock_guard Lock(OnlineOnlyMutex_);
+		OnlineOnlyReplies_.erase(ID);
 	}
 
 	void CommandManager::onCommandRunnerTimer([[maybe_unused]] Poco::Timer &timer) {
@@ -509,7 +518,6 @@ namespace OpenWifi {
 		CInfo.SerialNumber = SerialNumberInt;
 		CInfo.Command = Command;
 		CInfo.Deferred = Deferred;
-		CInfo.OnlineOnly = OnlineOnly;
 		CInfo.UUID = UUID;
 		if (Command == APCommands::Commands::script && Deferred) {
 			CInfo.State = 2;
@@ -529,7 +537,10 @@ namespace OpenWifi {
 										 SerialNumber, RPC_ID));
 		//	Do not change the order. It is possible that an RPC completes before it is entered in
 		// the map. So we insert it 	first, even if we may need to remove it later upon failure.
-		if (!oneway_rpc) {
+		if (OnlineOnly) {
+			std::lock_guard Lock(OnlineOnlyMutex_);
+			OnlineOnlyReplies_.emplace(RPC_ID, OnlineOnlyReply{SerialNumberInt, CInfo.rpc_entry});
+		} else if (!oneway_rpc) {
 			std::lock_guard Lock(LocalMutex_);
 			OutStandingRequests_[RPC_ID] = CInfo;
 		}
@@ -537,6 +548,14 @@ namespace OpenWifi {
 			poco_debug(Logger(), fmt::format("{}: Sent command. ID: {}", UUID, RPC_ID));
 			Sent = true;
 			return CInfo.rpc_entry;
+		} else if (OnlineOnly) {
+			std::lock_guard Lock(OnlineOnlyMutex_);
+			auto Request = OnlineOnlyReplies_.find(RPC_ID);
+			if (Request != OnlineOnlyReplies_.end() && Request->second.Received) {
+				Sent = true;
+				return CInfo.rpc_entry;
+			}
+			OnlineOnlyReplies_.erase(RPC_ID);
 		} else if (!oneway_rpc) {
 			std::lock_guard Lock(LocalMutex_);
 			OutStandingRequests_.erase(RPC_ID);

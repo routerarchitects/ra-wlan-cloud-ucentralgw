@@ -12,6 +12,7 @@
 #include <iostream>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <vector>
 
@@ -54,11 +55,12 @@ namespace {
 	struct Frame {
 		Poco::JSON::Object::Ptr payload;
 		std::uint64_t sent;
+		std::chrono::milliseconds acknowledgementWait;
 	};
 
 	class TestConnection : public AP_Connection {
 	  public:
-		enum class FirstSend { Confirm, Hold, Disconnect };
+		enum class FirstSend { Confirm, Hold, Disconnect, ReplyBeforeSendFailure };
 
 		TestConnection(const std::string &serial, AP_Server &server, FirstSend action, std::string reply)
 			: AP_Connection(Poco::Logger::root(), nullptr, Utils::SerialNumberToInt(serial)),
@@ -73,8 +75,8 @@ namespace {
 		bool ValidatedDevice() override { return true; }
 		void ProcessIncomingFrame() override {}
 
-		bool Send(const std::string &payload, std::chrono::milliseconds) override {
-			const Frame frame{Parse(payload), Utils::Now()};
+		bool Send(const std::string &payload, std::chrono::milliseconds acknowledgementWait) override {
+			const Frame frame{Parse(payload), Utils::Now(), acknowledgementWait};
 			bool first;
 			{
 				std::lock_guard lock(Mutex_);
@@ -93,14 +95,16 @@ namespace {
 			if (!reply.empty()) {
 				Respond(frame, reply);
 			}
-			return true;
+			return !first || Action_ != FirstSend::ReplyBeforeSendFailure;
 		}
 
 		void Respond(const Frame &frame, const std::string &payload = Ack) {
 			auto reply = Parse(payload);
 			reply->set("jsonrpc", "2.0");
 			reply->set("id", frame.payload->getValue<std::uint64_t>("id"));
-			ProcessJSONRPCResult(reply);
+			std::ostringstream framePayload;
+			reply->stringify(framePayload);
+			ProcessWebSocketPayload(framePayload.str());
 		}
 
 		void Disconnect() {
@@ -434,6 +438,17 @@ namespace {
 		Check(CommandHistory(serial).size() == 1, "only the successful retry must be recorded");
 	}
 
+	void TestAcknowledgementBeforeSendFailure(Gateway &gateway) {
+		const std::string serial = "020000000107";
+		CreateDevice(serial);
+		auto connection = gateway.Connect(serial, Send::ReplyBeforeSendFailure);
+		const auto response = Upgrade(serial, OnlineOnly);
+		const auto frame = connection->WaitForFrame();
+		ExpectUpgradeResult(response, frame, "completed");
+		Check(connection->FrameCount() == 1 && CommandHistory(serial).size() == 1,
+			  "the acknowledgement must confirm the original send and record its result");
+	}
+
 	void TestBusyWithAnotherCommand(Gateway &gateway) {
 		const std::string serial = "020000000095";
 		CreateDevice(serial);
@@ -560,7 +575,8 @@ namespace {
 		request.Finish();
 
 		const auto timedOut = ExpectUpgradeResult(response, frame, "timedout");
-		Check(timedOut.Completed >= timedOut.Executed + 29 && connection->FrameCount() == 1 &&
+		Check(frame.acknowledgementWait == 1s && timedOut.Completed >= timedOut.Executed + 1 &&
+				  connection->FrameCount() == 1 &&
 				  CommandHistory(serial).size() == 1,
 			  "timeout must preserve the initial send time with a single terminal record");
 		connection->Respond(frame);
@@ -674,6 +690,7 @@ int main() {
 					   << "openwifi.system.uri.ui=http://localhost\n"
 					   << "storage.type=sqlite\n"
 					   << "storage.type.sqlite.db=test.db\n"
+					   << "upgrade.onlineonly.timeout=1\n"
 					   << "logging.type=null\n"
 					   << "logging.websocket=true\n";
 			std::ofstream registry(directory.path() + "/registry.json");
@@ -697,12 +714,13 @@ int main() {
 		TestKafkaRejection(gateway);
 		TestSignatureRequirement(gateway);
 		TestDisconnectDuringSend(gateway);
+		TestAcknowledgementBeforeSendFailure(gateway);
 		TestBusyWithAnotherCommand(gateway);
 		TestRejectedAndInvalidReplies(gateway);
 		TestAcknowledgementPreservesHistory(gateway);
 		TestOverlappingRequests(gateway);
-		TestPersistenceFailurePreservesAck(gateway, directory.path() + "/test.db");
 		TestAcknowledgementTimeout(gateway);
+		TestPersistenceFailurePreservesAck(gateway, directory.path() + "/test.db");
 	} catch (const Poco::Exception &e) {
 		std::cerr << e.displayText() << '\n';
 		return 1;
