@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+ * Copyright (c) 2025 Infernet Systems Pvt Ltd
+ * Portions copyright (c) Telecom Infra Project (TIP), BSD-3-Clause
+ */
+
 //
 //	License type: BSD 3-Clause License
 //	License copy: https://github.com/Telecominfraproject/wlan-cloud-ucentralgw/blob/master/LICENSE
@@ -41,6 +47,41 @@ namespace OpenWifi {
 	  public:
 		using objtype_t = Poco::JSON::Object::Ptr;
 		using promise_type_t = std::promise<objtype_t>;
+
+		class UpgradeReservation {
+		  public:
+			UpgradeReservation() = default;
+			~UpgradeReservation();
+			UpgradeReservation(const UpgradeReservation &) = delete;
+			UpgradeReservation &operator=(const UpgradeReservation &) = delete;
+			UpgradeReservation(UpgradeReservation &&Other) noexcept
+				: Manager_(Other.Manager_), Serial_(Other.Serial_) {
+				Other.Manager_ = nullptr;
+				Other.Serial_ = 0;
+			}
+			UpgradeReservation &operator=(UpgradeReservation &&Other) noexcept {
+				if (this != &Other) {
+					Manager_ = Other.Manager_;
+					Serial_ = Other.Serial_;
+					Other.Manager_ = nullptr;
+					Other.Serial_ = 0;
+				}
+				return *this;
+			}
+			explicit operator bool() const { return Manager_ != nullptr; }
+
+		  private:
+			friend class CommandManager;
+			UpgradeReservation(CommandManager &Manager, std::uint64_t Serial)
+				: Manager_(&Manager), Serial_(Serial) {}
+
+			CommandManager *Manager_ = nullptr;
+			std::uint64_t Serial_ = 0;
+		};
+
+		[[nodiscard]] UpgradeReservation ReserveUpgrade(const std::string &SerialNumber,
+			const std::string &UUID, std::string &BusyUUID, APCommands::Commands &BusyCommand,
+			bool CheckPending = false);
 
 		struct CommandInfo {
 			std::uint64_t Id = 0;
@@ -92,9 +133,11 @@ namespace OpenWifi {
 		std::shared_ptr<promise_type_t>
 		PostCommand(uint64_t RPC_ID, APCommands::Commands Command, const std::string &SerialNumber,
 					const std::string &Method, const Poco::JSON::Object &Params,
-					const std::string &UUID, bool &Sent, bool rpc, bool Deferred,std::chrono::milliseconds WaitTimeInMs = std::chrono::milliseconds{30000}) {
+					const std::string &UUID, bool &Sent, bool rpc, bool Deferred,
+					std::chrono::milliseconds WaitTimeInMs = std::chrono::milliseconds{30000},
+					bool OnlineOnly = false) {
 			return PostCommand(RPC_ID, Command, SerialNumber, Method, Params, UUID, false, false,
-							   Sent, rpc, Deferred, WaitTimeInMs);
+							   Sent, rpc, Deferred, WaitTimeInMs, OnlineOnly);
 		}
 
 		std::shared_ptr<promise_type_t>
@@ -124,19 +167,10 @@ namespace OpenWifi {
 			OutStandingRequests_.erase(Id);
 		}
 
-		inline bool CommandRunningForDevice(std::uint64_t SerialNumber, std::string &uuid,
-											APCommands::Commands &command) {
-			std::lock_guard Lock(LocalMutex_);
-
-			for (const auto &[Request, Command] : OutStandingRequests_) {
-				if (Command.SerialNumber == SerialNumber) {
-					uuid = Command.UUID;
-					command = Command.Command;
-					return true;
-				}
-			}
-			return false;
-		}
+		bool CommandRunningForDevice(std::uint64_t SerialNumber, std::string &UUID,
+									 APCommands::Commands &Command);
+		bool CompleteOnlineOnlyReply(std::uint64_t SerialNumber, const objtype_t &Reply);
+		void RemoveOnlineOnlyReply(std::uint64_t ID);
 
 		inline void ClearQueue(std::uint64_t SerialNumber) {
 			std::lock_guard Lock(LocalMutex_);
@@ -165,11 +199,21 @@ namespace OpenWifi {
 		bool FireAndForget(const std::string &SerialNumber, const std::string &Method,
 						   const Poco::JSON::Object &Params);
 	  private:
+		struct OnlineOnlyReply {
+			std::uint64_t SerialNumber;
+			std::shared_ptr<promise_type_t> Promise;
+			bool Received = false;
+		};
+
 		mutable std::mutex LocalMutex_;
 		std::atomic_bool Running_ = false;
 		Poco::Thread ManagerThread;
 		std::atomic_uint64_t Id_ = 3; //	do not start @1. We ignore ID=1 & 0 is illegal..
 		std::map<std::uint64_t, CommandInfo> OutStandingRequests_;
+		std::map<std::uint64_t, std::string> UpgradeReservations_;
+		// The HTTP waiter owns these entries and their acknowledgement deadline.
+		std::mutex OnlineOnlyMutex_;
+		std::map<std::uint64_t, OnlineOnlyReply> OnlineOnlyReplies_;
 		Poco::Timer JanitorTimer_;
 		std::unique_ptr<Poco::TimerCallback<CommandManager>> JanitorCallback_;
 		Poco::Timer CommandRunnerTimer_;
@@ -184,7 +228,12 @@ namespace OpenWifi {
 		PostCommand(uint64_t RPCID, APCommands::Commands Command, const std::string &SerialNumber,
 					const std::string &Method, const Poco::JSON::Object &Params,
 					const std::string &UUID, bool oneway_rpc, bool disk_only, bool &Sent,
-					bool rpc_call, bool Deferred = false,std::chrono::milliseconds WaitTimeInMs = std::chrono::milliseconds{30000} );
+					bool rpc_call, bool Deferred = false,
+					std::chrono::milliseconds WaitTimeInMs = std::chrono::milliseconds{30000},
+					bool OnlineOnly = false);
+
+		bool FindRunningCommand(std::uint64_t SerialNumber, std::string &UUID,
+								APCommands::Commands &Command) const;
 
 		bool CompleteScriptCommand(CommandInfo &Command, const Poco::JSON::Object::Ptr &Payload,
 								   std::chrono::duration<double, std::milli> rpc_execution_time);

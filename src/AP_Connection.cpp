@@ -63,6 +63,36 @@ namespace OpenWifi {
 		GWWebSocketNotifications::DeviceDisconnected(N);
 	}
 
+	void AP_Connection::ProcessWebSocketPayload(const std::string &Payload) {
+		Poco::JSON::Parser Parser;
+		auto Message = Parser.parse(Payload).extract<Poco::JSON::Object::Ptr>();
+		const bool HasJSONRPC = Message->has(uCentralProtocol::JSONRPC);
+		if (HasJSONRPC && Message->has(uCentralProtocol::METHOD) &&
+			Message->has(uCentralProtocol::PARAMS)) {
+			ProcessJSONRPCEvent(Message);
+		} else if (Message->has(uCentralProtocol::ID) &&
+				   CommandManager()->CompleteOnlineOnlyReply(SerialNumberInt_, Message)) {
+			poco_trace(Logger_, fmt::format("RPC-RESULT({}): payload: {}", CId_, Payload));
+		} else if (HasJSONRPC && Message->has(uCentralProtocol::RESULT) &&
+				   Message->has(uCentralProtocol::ID)) {
+			poco_trace(Logger_, fmt::format("RPC-RESULT({}): payload: {}", CId_, Payload));
+			ProcessJSONRPCResult(Message);
+		} else if (HasJSONRPC) {
+			poco_warning(Logger_, fmt::format("INVALID-PAYLOAD({}): Payload is not JSON-RPC 2.0: {}",
+											 CId_, Payload));
+		} else if (Message->has(uCentralProtocol::RADIUS)) {
+			ProcessIncomingRadiusData(Message);
+		} else {
+			std::ostringstream MessageText;
+			Message->stringify(MessageText);
+			poco_warning(
+				Logger_,
+				fmt::format("FRAME({}): illegal transaction header, missing 'jsonrpc': {}",
+							CId_, MessageText.str()));
+			Errors_++;
+		}
+	}
+
 	void AP_Connection::ProcessJSONRPCResult(Poco::JSON::Object::Ptr Doc) {
 		poco_trace(Logger_, fmt::format("RECEIVED-RPC({}): {}.", CId_,
 										Doc->get(uCentralProtocol::ID).toString()));

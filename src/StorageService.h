@@ -235,7 +235,8 @@ namespace OpenWifi {
 		bool DefaultFirmwareAlreadyExists(std::string &Name);
 
 		bool AddCommand(std::string &SerialNumber, GWObjects::CommandDetails &Command,
-						CommandExecutionType Type);
+						CommandExecutionType Type, bool ConfirmedDispatch = false);
+		bool GetPendingUpgradeUUID(const std::string &SerialNumber, std::string &UUID);
 		bool GetCommands(std::string &SerialNumber, uint64_t FromDate, uint64_t ToDate,
 						 uint64_t Offset, uint64_t HowMany,
 						 std::vector<GWObjects::CommandDetails> &Commands);

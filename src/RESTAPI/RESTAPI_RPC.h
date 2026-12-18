@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+ * Copyright (c) 2025 Infernet Systems Pvt Ltd
+ * Portions copyright (c) Telecom Infra Project (TIP), BSD-3-Clause
+ */
+
 //
 // Created by stephane bourque on 2021-06-28.
 //
@@ -22,15 +28,19 @@
 
 namespace OpenWifi::RESTAPI_RPC {
 
+	enum class DispatchPolicy { Standard, OnlineOnly };
+
 	void WaitForCommand(uint64_t RPCID, APCommands::Commands Command, bool RetryLater,
 						GWObjects::CommandDetails &Cmd, Poco::JSON::Object &Params,
 						Poco::Net::HTTPServerRequest &Request,
 						Poco::Net::HTTPServerResponse &Response,
 						std::chrono::milliseconds WaitTimeInMs, Poco::JSON::Object *ObjectToReturn,
-						RESTAPIHandler *Handler, Poco::Logger &Logger, bool Deferred = false);
+						RESTAPIHandler *Handler, Poco::Logger &Logger, bool Deferred = false,
+						DispatchPolicy Policy = DispatchPolicy::Standard);
 
 	void SetCommandStatus(GWObjects::CommandDetails &Cmd, Poco::Net::HTTPServerRequest &Request,
 						  Poco::Net::HTTPServerResponse &Response, RESTAPIHandler *handler,
-						  OpenWifi::Storage::CommandExecutionType Status, Poco::Logger &Logger);
+						  OpenWifi::Storage::CommandExecutionType Status, Poco::Logger &Logger,
+						  DispatchPolicy Policy = DispatchPolicy::Standard);
 
 } // namespace OpenWifi::RESTAPI_RPC

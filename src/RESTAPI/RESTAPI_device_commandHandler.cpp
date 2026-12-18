@@ -251,7 +251,7 @@ namespace OpenWifi {
 				}
 				std::string Command_UUID;
 				APCommands::Commands CommandName;
-				if (!PostCommand.AllowParallel &&
+				if (Command != APCommands::Commands::upgrade && !PostCommand.AllowParallel &&
 					CommandManager()->CommandRunningForDevice(SerialNumberInt_, Command_UUID,
 															  CommandName)) {
 					auto Extra = fmt::format("UUID={} Command={}", Command_UUID,
@@ -1000,11 +1000,41 @@ namespace OpenWifi {
 		const auto &Obj = ParsedBody_;
 
 		if (Obj->has(RESTAPI::Protocol::URI) && Obj->has(RESTAPI::Protocol::SERIALNUMBER)) {
+			bool OnlineOnly = false;
+			if (Obj->has("onlineOnly")) {
+				const auto Flag = Obj->get("onlineOnly");
+				if (!Flag.isBoolean()) {
+					return BadRequest(RESTAPI::Errors::MissingOrInvalidParameters);
+				}
+				OnlineOnly = Flag.extract<bool>();
+			}
+			if (OnlineOnly && Obj->has(RESTAPI::Protocol::WHEN)) {
+				const auto When = Obj->get(RESTAPI::Protocol::WHEN);
+				if (!When.isNumeric() || When.isBoolean() || When.convert<double>() != 0) {
+					return BadRequest(RESTAPI::Errors::MissingOrInvalidParameters);
+				}
+			}
 
 			auto SNum = Obj->get(RESTAPI::Protocol::SERIALNUMBER).toString();
 			if (SerialNumber_ != SNum) {
 				CallCanceled("UPGRADE", CMD_UUID, CMD_RPC, RESTAPI::Errors::SerialNumberMismatch);
 				return BadRequest(RESTAPI::Errors::SerialNumberMismatch);
+			}
+			if (OnlineOnly && GetAPServer()->Name() == "KafkaServer") {
+				return BadRequest(RESTAPI::Errors::OnlyWSSupported);
+			}
+
+			std::string BusyUUID;
+			auto BusyCommand = APCommands::Commands::unknown;
+			auto Reservation = CommandManager()->ReserveUpgrade(SerialNumber_, CMD_UUID, BusyUUID,
+															 BusyCommand, OnlineOnly);
+			if (!Reservation) {
+				if (BusyCommand == APCommands::Commands::unknown) {
+					return ReturnStatus(Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR);
+				}
+				auto Extra = fmt::format("UUID={} Command={}", BusyUUID, APCommands::to_string(BusyCommand));
+				CallCanceled("UPGRADE", RESTAPI::Errors::DeviceIsAlreadyBusy, Extra);
+				return BadRequest(RESTAPI::Errors::DeviceIsAlreadyBusy, Extra);
 			}
 
 			GWObjects::Device DeviceInfo;
@@ -1014,7 +1044,7 @@ namespace OpenWifi {
 
 			std::string FWSignature = GetParameter("FWsignature", "");
 			auto URI = GetS(RESTAPI::Protocol::URI, Obj);
-			auto When = GetWhen(Obj);
+			auto When = OnlineOnly ? 0 : GetWhen(Obj);
 
 			auto KeepRedirector = GetB(RESTAPI::Protocol::KEEPREDIRECTOR, Obj, true);
 
@@ -1051,9 +1081,19 @@ namespace OpenWifi {
 			Params.stringify(ParamStream);
 			Cmd.Details = ParamStream.str();
 
+			const auto Policy = OnlineOnly ? RESTAPI_RPC::DispatchPolicy::OnlineOnly
+										   : RESTAPI_RPC::DispatchPolicy::Standard;
+			auto EffectiveTimeout = timeout;
+			if (OnlineOnly) {
+				auto TimeoutSec = MicroServiceConfigGetInt("upgrade.onlineonly.timeout", 150);
+				if (TimeoutSec <= 0) {
+					TimeoutSec = 150;
+				}
+				EffectiveTimeout = std::chrono::milliseconds(TimeoutSec * 1000);
+			}
 			return RESTAPI_RPC::WaitForCommand(CMD_RPC, APCommands::Commands::upgrade, true, Cmd,
-											   Params, *Request, *Response, timeout, nullptr, this,
-											   Logger_);
+											   Params, *Request, *Response, EffectiveTimeout, nullptr, this,
+											   Logger_, false, Policy);
 		}
 		BadRequest(RESTAPI::Errors::MissingOrInvalidParameters);
 	}
