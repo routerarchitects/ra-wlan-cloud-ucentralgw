@@ -1,3 +1,9 @@
+<!--
+SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+Copyright (c) 2025 Infernet Systems Pvt Ltd
+Portions copyright (c) Telecom Infra Project (TIP), BSD-3-Clause
+-->
+
 # Controller Configuration Parameters
 
 ## OWGW Specific Parameters
@@ -124,6 +130,12 @@ How long between outstanding RPC clean-ups.
 
 #### command.queue
 How long should te gateway wait between running its queue.
+
+#### upgrade.onlineonly.timeout
+
+The number of seconds OWGW waits for a device acknowledgement after sending an online-only firmware upgrade. The default is 150 seconds.
+
+When changing this setting, update Mango FMS's `OWGW_UPGRADE_RPC_TIMEOUT` in the same rollout. Verify that the FMS HTTP deadline covers the gateway wait, request preparation, and network time. Verify that the dispatch lease covers the call and recording its result. Rerun the late-acknowledgement and caller-cancellation tests. [Mango FMS timeout and lease settings](https://github.com/routerarchitects/mango-fms/blob/9c3e349fec95899f02c7ac09acee2da1eb22636f/docs/DESIGN.md#L392-L394)
 
 ### IP to Country Parameters
 The controller has the ability to find the location of the IP of each Access Points. This uses an external IP location service. Currently,

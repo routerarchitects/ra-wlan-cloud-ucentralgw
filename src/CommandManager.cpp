@@ -282,31 +282,31 @@ namespace OpenWifi {
 			[C](const std::pair<std::uint64_t, CommandInfo> &r) { return r.second.UUID == C; });
 	}
 
-	CommandManager::UpgradeReservation::~UpgradeReservation() {
+	CommandManager::CommandReservation::~CommandReservation() {
 		if (Manager_) {
 			std::lock_guard Lock(Manager_->LocalMutex_);
-			Manager_->UpgradeReservations_.erase(Serial_);
+			Manager_->CommandReservations_.erase(Serial_);
 		}
 	}
 
-	CommandManager::UpgradeReservation CommandManager::ReserveUpgrade(
-		const std::string &SerialNumber, const std::string &UUID, std::string &BusyUUID,
-		APCommands::Commands &BusyCommand, bool CheckPending) {
+	CommandManager::CommandReservation CommandManager::ReserveCommand(
+		const std::string &SerialNumber, const std::string &UUID, APCommands::Commands Command,
+		std::string &BusyUUID, APCommands::Commands &BusyCommand, bool CheckPendingUpgrade) {
 		auto Serial = Utils::SerialNumberToInt(SerialNumber);
 		std::unique_lock Lock(LocalMutex_);
-		if (auto Existing = UpgradeReservations_.find(Serial); Existing != UpgradeReservations_.end()) {
-			BusyUUID = Existing->second;
-			BusyCommand = APCommands::Commands::upgrade;
+		if (auto Existing = CommandReservations_.find(Serial); Existing != CommandReservations_.end()) {
+			BusyUUID = Existing->second.UUID;
+			BusyCommand = Existing->second.Command;
 			return {};
 		}
 		if (FindRunningCommand(Serial, BusyUUID, BusyCommand)) {
 			return {};
 		}
-		UpgradeReservations_.emplace(Serial, UUID);
-		UpgradeReservation Reservation(*this, Serial);
+		CommandReservations_.emplace(Serial, ReservedCommand{UUID, Command});
+		CommandReservation Reservation(*this, Serial);
 		Lock.unlock();
 
-		if (CheckPending) {
+		if (CheckPendingUpgrade) {
 			if (!StorageService()->GetPendingUpgradeUUID(SerialNumber, BusyUUID)) {
 				return {};
 			}
@@ -328,17 +328,6 @@ namespace OpenWifi {
 			}
 		}
 		return false;
-	}
-
-	bool CommandManager::CommandRunningForDevice(std::uint64_t SerialNumber, std::string &UUID,
-												  APCommands::Commands &Command) {
-		std::lock_guard Lock(LocalMutex_);
-		if (auto Upgrade = UpgradeReservations_.find(SerialNumber); Upgrade != UpgradeReservations_.end()) {
-			UUID = Upgrade->second;
-			Command = APCommands::Commands::upgrade;
-			return true;
-		}
-		return FindRunningCommand(SerialNumber, UUID, Command);
 	}
 
 	bool CommandManager::CompleteOnlineOnlyReply(std::uint64_t SerialNumber, const objtype_t &Reply) {
@@ -423,12 +412,10 @@ namespace OpenWifi {
 
 							std::string ExecutingUUID;
 							APCommands::Commands ExecutingCommand = APCommands::Commands::unknown;
-							const bool IsUpgrade = Cmd.Command == uCentralProtocol::UPGRADE;
-							auto Reservation = IsUpgrade
-								? ReserveUpgrade(Cmd.SerialNumber, Cmd.UUID, ExecutingUUID, ExecutingCommand)
-								: UpgradeReservation{};
-							if (IsUpgrade ? !Reservation : CommandRunningForDevice(
-									SerialNumberInt, ExecutingUUID, ExecutingCommand)) {
+							const auto Command = APCommands::to_apcommand(Cmd.Command.c_str());
+							auto Reservation = ReserveCommand(Cmd.SerialNumber, Cmd.UUID, Command,
+															  ExecutingUUID, ExecutingCommand);
+							if (!Reservation) {
 								poco_trace(
 									MyLogger,
 									fmt::format("{}: Serial={} Command={} Device is already busy "
@@ -438,7 +425,7 @@ namespace OpenWifi {
 												APCommands::to_string(ExecutingCommand)));
 								continue;
 							}
-							if (IsUpgrade) {
+							if (Command == APCommands::Commands::upgrade) {
 								// The scheduler's batch may predate cancellation or another dispatch.
 								GWObjects::CommandDetails Current;
 								if (!StorageService()->GetCommand(Cmd.UUID, Current) || Current.Executed ||
@@ -455,9 +442,8 @@ namespace OpenWifi {
 								fmt::format("{}: Serial={} Command={} Preparing execution.",
 											Cmd.UUID, Cmd.SerialNumber, Cmd.Command));
 							auto Params = P.parse(Cmd.Details).extract<Poco::JSON::Object::Ptr>();
-							auto Result = PostCommandDisk(
-								Next_RPC_ID(), APCommands::to_apcommand(Cmd.Command.c_str()),
-								Cmd.SerialNumber, Cmd.Command, *Params, Cmd.UUID, Sent);
+							PostCommandDisk(Next_RPC_ID(), Command, Cmd.SerialNumber, Cmd.Command,
+											*Params, Cmd.UUID, Sent);
 							if (Sent) {
 								StorageService()->SetCommandExecuted(Cmd.UUID);
 								poco_debug(MyLogger,

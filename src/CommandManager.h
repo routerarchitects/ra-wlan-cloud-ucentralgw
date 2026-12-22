@@ -48,40 +48,29 @@ namespace OpenWifi {
 		using objtype_t = Poco::JSON::Object::Ptr;
 		using promise_type_t = std::promise<objtype_t>;
 
-		class UpgradeReservation {
+		class CommandReservation {
 		  public:
-			UpgradeReservation() = default;
-			~UpgradeReservation();
-			UpgradeReservation(const UpgradeReservation &) = delete;
-			UpgradeReservation &operator=(const UpgradeReservation &) = delete;
-			UpgradeReservation(UpgradeReservation &&Other) noexcept
-				: Manager_(Other.Manager_), Serial_(Other.Serial_) {
-				Other.Manager_ = nullptr;
-				Other.Serial_ = 0;
-			}
-			UpgradeReservation &operator=(UpgradeReservation &&Other) noexcept {
-				if (this != &Other) {
-					Manager_ = Other.Manager_;
-					Serial_ = Other.Serial_;
-					Other.Manager_ = nullptr;
-					Other.Serial_ = 0;
-				}
-				return *this;
-			}
+			CommandReservation() = default;
+			~CommandReservation();
+			CommandReservation(const CommandReservation &) = delete;
+			CommandReservation &operator=(const CommandReservation &) = delete;
+			CommandReservation(CommandReservation &&Other) noexcept
+				: Manager_(std::exchange(Other.Manager_, nullptr)), Serial_(Other.Serial_) {}
+			CommandReservation &operator=(CommandReservation &&) = delete;
 			explicit operator bool() const { return Manager_ != nullptr; }
 
 		  private:
 			friend class CommandManager;
-			UpgradeReservation(CommandManager &Manager, std::uint64_t Serial)
+			CommandReservation(CommandManager &Manager, std::uint64_t Serial)
 				: Manager_(&Manager), Serial_(Serial) {}
 
 			CommandManager *Manager_ = nullptr;
 			std::uint64_t Serial_ = 0;
 		};
 
-		[[nodiscard]] UpgradeReservation ReserveUpgrade(const std::string &SerialNumber,
-			const std::string &UUID, std::string &BusyUUID, APCommands::Commands &BusyCommand,
-			bool CheckPending = false);
+		[[nodiscard]] CommandReservation ReserveCommand(const std::string &SerialNumber,
+			const std::string &UUID, APCommands::Commands Command, std::string &BusyUUID,
+			APCommands::Commands &BusyCommand, bool CheckPendingUpgrade = false);
 
 		struct CommandInfo {
 			std::uint64_t Id = 0;
@@ -167,8 +156,6 @@ namespace OpenWifi {
 			OutStandingRequests_.erase(Id);
 		}
 
-		bool CommandRunningForDevice(std::uint64_t SerialNumber, std::string &UUID,
-									 APCommands::Commands &Command);
 		bool CompleteOnlineOnlyReply(std::uint64_t SerialNumber, const objtype_t &Reply);
 		void RemoveOnlineOnlyReply(std::uint64_t ID);
 
@@ -199,6 +186,11 @@ namespace OpenWifi {
 		bool FireAndForget(const std::string &SerialNumber, const std::string &Method,
 						   const Poco::JSON::Object &Params);
 	  private:
+		struct ReservedCommand {
+			std::string UUID;
+			APCommands::Commands Command;
+		};
+
 		struct OnlineOnlyReply {
 			std::uint64_t SerialNumber;
 			std::shared_ptr<promise_type_t> Promise;
@@ -210,7 +202,7 @@ namespace OpenWifi {
 		Poco::Thread ManagerThread;
 		std::atomic_uint64_t Id_ = 3; //	do not start @1. We ignore ID=1 & 0 is illegal..
 		std::map<std::uint64_t, CommandInfo> OutStandingRequests_;
-		std::map<std::uint64_t, std::string> UpgradeReservations_;
+		std::map<std::uint64_t, ReservedCommand> CommandReservations_;
 		// The HTTP waiter owns these entries and their acknowledgement deadline.
 		std::mutex OnlineOnlyMutex_;
 		std::map<std::uint64_t, OnlineOnlyReply> OnlineOnlyReplies_;

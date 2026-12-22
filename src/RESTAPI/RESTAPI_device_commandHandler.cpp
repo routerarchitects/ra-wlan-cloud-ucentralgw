@@ -249,17 +249,21 @@ namespace OpenWifi {
 					CallCanceled(Command_.c_str(), RESTAPI::Errors::DeviceNotConnected);
 					return BadRequest(RESTAPI::Errors::DeviceNotConnected);
 				}
-				std::string Command_UUID;
-				APCommands::Commands CommandName;
-				if (Command != APCommands::Commands::upgrade && !PostCommand.AllowParallel &&
-					CommandManager()->CommandRunningForDevice(SerialNumberInt_, Command_UUID,
-															  CommandName)) {
-					auto Extra = fmt::format("UUID={} Command={}", Command_UUID,
-											 APCommands::to_string(CommandName));
+				auto UUID = MicroServiceCreateUUID();
+				std::string BusyUUID;
+				auto BusyCommand = APCommands::Commands::unknown;
+				// Upgrade acquires the same reservation after validating its request options.
+				const bool ReserveBeforeHandling =
+					Command != APCommands::Commands::upgrade && !PostCommand.AllowParallel;
+				auto Reservation = ReserveBeforeHandling
+					? CommandManager()->ReserveCommand(SerialNumber_, UUID, Command, BusyUUID, BusyCommand)
+					: CommandManager::CommandReservation{};
+				if (ReserveBeforeHandling && !Reservation) {
+					auto Extra = fmt::format("UUID={} Command={}", BusyUUID,
+											 APCommands::to_string(BusyCommand));
 					CallCanceled(Command_.c_str(), RESTAPI::Errors::DeviceIsAlreadyBusy, Extra);
 					return BadRequest(RESTAPI::Errors::DeviceIsAlreadyBusy, Extra);
 				}
-				auto UUID = MicroServiceCreateUUID();
 				auto RPC = CommandManager()->Next_RPC_ID();
 				poco_debug(Logger_, fmt::format("Command {} TID={} can proceed. Identified as {} "
 												"and RPCID as {}. thr_id={}",
@@ -1026,8 +1030,9 @@ namespace OpenWifi {
 
 			std::string BusyUUID;
 			auto BusyCommand = APCommands::Commands::unknown;
-			auto Reservation = CommandManager()->ReserveUpgrade(SerialNumber_, CMD_UUID, BusyUUID,
-															 BusyCommand, OnlineOnly);
+			auto Reservation = CommandManager()->ReserveCommand(SerialNumber_, CMD_UUID,
+																APCommands::Commands::upgrade,
+																BusyUUID, BusyCommand, OnlineOnly);
 			if (!Reservation) {
 				if (BusyCommand == APCommands::Commands::unknown) {
 					return ReturnStatus(Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR);

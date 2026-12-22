@@ -10,15 +10,18 @@
 #include <functional>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <vector>
 
+#include "Poco/Channel.h"
 #include "Poco/Data/Session.h"
 #include "Poco/Event.h"
 #include "Poco/JSON/Parser.h"
+#include "Poco/Message.h"
 #include "Poco/TemporaryFile.h"
 #include "Poco/Thread.h"
 #include "Poco/URI.h"
@@ -173,6 +176,48 @@ namespace {
 		bool Joined_ = false;
 	};
 
+	class PauseAtLog {
+		class PauseChannel final : public Poco::Channel {
+		  public:
+			explicit PauseChannel(std::string message) : Message_(std::move(message)) {}
+
+			void log(const Poco::Message &message) override {
+				if (message.getText().find(Message_) != std::string::npos) {
+					Reached_.set();
+					Check(Continue_.tryWait(5000), "test did not resume the paused command");
+				}
+			}
+
+			Poco::Event Reached_;
+			Poco::Event Continue_;
+
+		  private:
+			std::string Message_;
+		};
+
+	  public:
+		PauseAtLog(Poco::Logger &logger, std::string message)
+			: Logger_(logger), PreviousChannel_(logger.getChannel()), PreviousLevel_(logger.getLevel()),
+			  Channel_(new PauseChannel(std::move(message))) {
+			Logger_.setChannel(Channel_);
+			Logger_.setLevel(Poco::Message::PRIO_DEBUG);
+		}
+
+		~PauseAtLog() {
+			Logger_.setChannel(PreviousChannel_);
+			Logger_.setLevel(PreviousLevel_);
+		}
+
+		void Wait() { Check(Channel_->Reached_.tryWait(5000), "command did not reach the pause"); }
+		void Resume() { Channel_->Continue_.set(); }
+
+	  private:
+		Poco::Logger &Logger_;
+		Poco::Channel::Ptr PreviousChannel_;
+		int PreviousLevel_;
+		Poco::AutoPtr<PauseChannel> Channel_;
+	};
+
 	class Gateway {
 	  public:
 		Gateway() {
@@ -229,7 +274,8 @@ namespace {
 	};
 
 	HttpResponse Post(const std::string &serial, const std::string &command,
-					  const std::string &options, const std::string &query = "") {
+					  const std::string &options, const std::string &query = "",
+					  Poco::Logger &logger = Poco::Logger::root()) {
 		const auto body = R"({"serialNumber":")" + serial + '"' + options + '}';
 		Test::MockHTTPServerResponse response;
 		Test::MockHTTPServerRequest request(response, body);
@@ -245,7 +291,7 @@ namespace {
 		Check(RESTAPIHandler::ParseBindings(path, RESTAPI_device_commandHandler::PathName(), bindings),
 			  "request must match the device command route");
 		RESTAPI_GenericServerAccounting accounting;
-		RESTAPI_device_commandHandler handler(bindings, Poco::Logger::root(), accounting, 1, true);
+		RESTAPI_device_commandHandler handler(bindings, logger, accounting, 1, true);
 		if (Poco::Thread::current() != nullptr) {
 			handler.handleRequest(request, response);
 		} else {
@@ -387,6 +433,49 @@ namespace {
 			  "online-only request must preserve the scheduled upgrade without sending a frame");
 	}
 
+	void TestSentLegacyUpgradeBlocksUntilExpiry(Gateway &gateway) {
+		const std::string serial = "020000000110";
+		CreateDevice(serial);
+		auto connection = gateway.Connect(serial);
+
+		GWObjects::CommandDetails legacy;
+		legacy.UUID = "556d551c-1bf0-4b61-a854-7d2ac07f0110";
+		legacy.SerialNumber = serial;
+		legacy.Command = "upgrade";
+		legacy.Details = R"({"uri":"https://example.test/legacy.bin","when":0})";
+		legacy.Submitted = legacy.Executed = Utils::Now();
+		const auto pending = Storage::CommandExecutionType::COMMAND_PENDING;
+		Check(StorageService()->AddCommand(legacy.SerialNumber, legacy, pending),
+			  "could not seed a sent legacy upgrade awaiting expiry");
+
+		const auto runScheduler = [] {
+			Worker scheduler([] {
+				Poco::Timer timer;
+				CommandManager()->onCommandRunnerTimer(timer);
+			});
+			scheduler.Finish();
+		};
+		runScheduler();
+		const auto busy = ExpectGatewayError(Upgrade(serial, OnlineOnly), 1145);
+		const auto beforeExpiry = CommandRecord(legacy.UUID);
+		Check(busy.find(legacy.UUID) != std::string::npos && beforeExpiry.Status == "pending" &&
+				  beforeExpiry.Executed == legacy.Executed && connection->FrameCount() == 0,
+			  "sent legacy upgrade must block online-only admission without being sent again");
+
+		legacy.Submitted -= CommandManager()->CommandTimeout() + 1;
+		legacy.Executed = legacy.Submitted;
+		Check(StorageService()->AddCommand(legacy.SerialNumber, legacy, pending),
+			  "could not age the sent legacy upgrade past command.timeout");
+		runScheduler();
+		Check(CommandRecord(legacy.UUID).Status == "timedout" && connection->FrameCount() == 0,
+			  "scheduler must time out the legacy record without resending it");
+
+		const auto upgrade = Upgrade(serial, OnlineOnly);
+		ExpectUpgradeResult(upgrade, connection->WaitForFrame(), "completed");
+		Check(connection->FrameCount() == 1 && CommandHistory(serial).size() == 2,
+			  "online-only upgrade must be admitted after expiry and keep both history entries");
+	}
+
 	void TestInvalidOptions(Gateway &gateway) {
 		const std::string serial = "020000000091";
 		CreateDevice(serial);
@@ -467,11 +556,67 @@ namespace {
 			  "upgrade must leave the active reboot as the only frame and history entry");
 	}
 
+	const std::string ConfigureOptions = R"(,"UUID":1,"configuration":"{\"uuid\":1}")";
+
+	void TestRESTConfigureAdmission(Gateway &gateway) {
+		const std::string serial = "020000000108";
+		CreateDevice(serial);
+		auto connection = gateway.Connect(serial);
+		auto &logger = Poco::Logger::get("test:rest-configure-admission");
+		PauseAtLog pause(logger, "CONFIGURE(");
+		HttpResponse configure;
+		Worker request([&] { configure = Post(serial, "configure", ConfigureOptions, "", logger); });
+		pause.Wait();
+		const auto upgrade = Upgrade(serial, OnlineOnly);
+		pause.Resume();
+		request.Finish();
+
+		Check(ExpectGatewayError(upgrade, 1145).find("Command=configure") != std::string::npos,
+			  "upgrade must report the admitted configure command as busy");
+		Check(configure.status == OK && connection->FrameCount() == 1 &&
+				  connection->WaitForFrame().payload->getValue<std::string>("method") == "configure",
+			  "only the admitted REST configure command may reach the device");
+		const auto next = Upgrade(serial, OnlineOnly);
+		ExpectUpgradeResult(next, connection->WaitForFrame(1), "completed");
+	}
+
+	void TestScheduledConfigureAdmission(Gateway &gateway) {
+		const std::string serial = "020000000109";
+		CreateDevice(serial);
+		const auto uuid = ExpectPending(Post(serial, "configure", ConfigureOptions), 0);
+		auto connection = gateway.Connect(serial, Send::Confirm, "");
+		PauseAtLog pause(Poco::Logger::get("CMD-MGR-SCHEDULER"),
+						 "Serial=" + serial + " Command=configure Preparing execution.");
+		Worker scheduler([] {
+			Poco::Timer timer;
+			CommandManager()->onCommandRunnerTimer(timer);
+		});
+		pause.Wait();
+		const auto duringAdmission = Upgrade(serial, OnlineOnly);
+		pause.Resume();
+		scheduler.Finish();
+
+		const auto frame = connection->WaitForFrame();
+		const auto duringExecution = Upgrade(serial, OnlineOnly);
+		connection->Respond(frame);
+		WaitForCommandStatus(uuid, "completed");
+
+		for (const auto &response : {duringAdmission, duringExecution}) {
+			Check(ExpectGatewayError(response, 1145).find("UUID=" + uuid) != std::string::npos,
+				  "upgrade must report the scheduled configure command as busy");
+		}
+		Check(connection->FrameCount() == 1 && frame.payload->getValue<std::string>("method") == "configure",
+			  "only the admitted scheduled configure command may reach the device");
+		const auto next = Upgrade(serial, OnlineOnly);
+		ExpectUpgradeResult(next, connection->WaitForFrame(1), "completed");
+	}
+
 	void TestRejectedAndInvalidReplies(Gateway &gateway) {
+		constexpr const char *InvalidAck = "Invalid upgrade acknowledgement";
 		struct ReplyCase {
 			const char *serial;
 			const char *reply;
-			std::optional<std::uint64_t> code;
+			std::uint64_t code;
 			const char *details;
 		};
 		for (const auto &test : {
@@ -479,7 +624,18 @@ namespace {
 						   73, "rejected"},
 				 ReplyCase{"020000000097", R"({"error":{"code":71,"message":"RPC rejected"}})",
 						   71, "RPC rejected"},
-				 ReplyCase{"020000000098", R"({"result":{"status":{}}})", std::nullopt, ""}}) {
+					 ReplyCase{"020000000098", R"({"result":{"status":{}}})", 1, InvalidAck},
+					 ReplyCase{"020000000121", R"({"error":{"code":-32602,"message":"Invalid params"}})",
+							   1, "Invalid params"},
+					 ReplyCase{"020000000122", R"({"error":"rejected","result":{"status":{"error":0}}})",
+							   1, InvalidAck},
+					 ReplyCase{"020000000123",
+							   R"({"error":{"code":71,"message":"RPC rejected"},"result":{"status":{"error":0}}})",
+							   1, InvalidAck},
+					 ReplyCase{"020000000124", R"({})", 1, InvalidAck},
+					 ReplyCase{"020000000125", R"({"error":"rejected"})", 1, InvalidAck},
+					 ReplyCase{"020000000126", R"({"error":{"message":"missing code"}})", 1, InvalidAck},
+					 ReplyCase{"020000000127", R"({"error":{"code":71}})", 1, InvalidAck}}) {
 			CreateDevice(test.serial);
 			auto connection = gateway.Connect(test.serial, Send::Confirm, test.reply);
 			const auto response = Upgrade(test.serial, OnlineOnly);
@@ -487,6 +643,19 @@ namespace {
 			Check(connection->FrameCount() == 1 && CommandHistory(test.serial).size() == 1,
 				  "failed upgrade must record only its terminal result");
 		}
+	}
+
+	void TestUnsignedUpgradeErrorCode(Gateway &gateway) {
+		const std::string serial = "020000000128";
+		CreateDevice(serial);
+		auto connection = gateway.Connect(serial, Send::Confirm,
+			R"({"result":{"status":{"error":18446744073709551615,"text":"rejected"}}})");
+		const auto response = Upgrade(serial, OnlineOnly);
+		Check(response.status == BadRequest && connection->FrameCount() == 1 &&
+				  response.body->getValue<std::string>("status") == "failed" &&
+				  response.body->getValue<std::uint64_t>("errorCode") ==
+					  std::numeric_limits<std::uint64_t>::max(),
+			  "upgrade response must preserve the full unsigned error code");
 	}
 
 	void TestAcknowledgementPreservesHistory(Gateway &gateway) {
@@ -708,8 +877,11 @@ int main() {
 		}
 
 		TestSchedulerOverlap(gateway);
+		TestRESTConfigureAdmission(gateway);
+		TestScheduledConfigureAdmission(gateway);
 		TestOfflineAndLegacyQueue();
 		TestPendingUpgradeTakesPriority(gateway);
+		TestSentLegacyUpgradeBlocksUntilExpiry(gateway);
 		TestInvalidOptions(gateway);
 		TestKafkaRejection(gateway);
 		TestSignatureRequirement(gateway);
@@ -717,6 +889,7 @@ int main() {
 		TestAcknowledgementBeforeSendFailure(gateway);
 		TestBusyWithAnotherCommand(gateway);
 		TestRejectedAndInvalidReplies(gateway);
+		TestUnsignedUpgradeErrorCode(gateway);
 		TestAcknowledgementPreservesHistory(gateway);
 		TestOverlappingRequests(gateway);
 		TestAcknowledgementTimeout(gateway);

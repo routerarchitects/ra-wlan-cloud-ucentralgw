@@ -647,7 +647,8 @@ components:
           type: string
         errorCode:
           type: integer
-          format: int64
+          format: uint64
+          minimum: 0
         errorText:
           type: string
           description: Error details for a rejected or invalid device reply.
@@ -2883,6 +2884,8 @@ paths:
         An online-only upgrade requires a direct WebSocket connection and is never queued.
         An upgrade already pending for the same device takes priority.
         The device's firmware signature policy applies to both modes.
+        If writing command history fails after an online-only dispatch, the gateway still returns
+        the upgrade outcome and command UUID. A later command history lookup by UUID may return HTTP 404.
       parameters:
         - in: path
           name: serialNumber
@@ -2907,7 +2910,9 @@ paths:
             For online-only upgrades, status is completed when the device acknowledges the command or
             timedout when the acknowledgement window expires after a confirmed send. Both return errorCode 0,
             the command UUID, and a positive executed timestamp for the send. Verify the firmware after the
-            device reconnects. A legacy upgrade may return pending for scheduled or offline dispatch.
+            device reconnects. For a legacy upgrade, pending with executed equal to zero indicates
+            a queued command. Pending with a positive executed timestamp indicates a send followed
+            by an acknowledgement timeout. Verify the firmware on reconnect for a sent legacy upgrade.
           content:
             application/json:
               schema:
@@ -2919,7 +2924,10 @@ paths:
             ErrorDescription starts with '1029:' (OnlyWSSupported) in Kafka mode or with '1033:'
             (DeviceNotConnected) if the device is offline or disconnects before the send is confirmed.
             A busy device or a pending upgrade returns '1145:' (DeviceIsAlreadyBusy). If an upgrade is
-            pending, ErrorDescription includes its UUID. A device rejection or an invalid reply returns
+            pending, ErrorDescription includes its UUID. A sent legacy upgrade with a pending status
+            blocks online-only dispatch until command.timeout expires and the scheduler marks it timedout,
+            or until the existing record is explicitly removed. Verify the previous upgrade's outcome
+            before removing its record. A device rejection or an invalid reply returns
             a command result with status failed, a positive errorCode, and error details in errorText.
             A positive error code from the device is preserved.
           content:

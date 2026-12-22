@@ -33,29 +33,39 @@ namespace OpenWifi::RESTAPI_RPC {
 				return Status::COMMAND_FAILED;
 			}
 
-			const auto RPCError = Reply->getObject(uCentralProtocol::ERROR);
-			const auto Result = RPCError ? RPCError : Reply->getObject(uCentralProtocol::RESULT);
-			if (!Result) {
+			const bool HasError = Reply->has(uCentralProtocol::ERROR);
+			const bool HasResult = Reply->has(uCentralProtocol::RESULT);
+			if (HasError == HasResult) {
 				return Status::COMMAND_FAILED;
 			}
-			const auto DeviceStatus = RPCError ? RPCError : Result->getObject(uCentralProtocol::STATUS);
+			const auto ReplyBody =
+				Reply->getObject(HasError ? uCentralProtocol::ERROR : uCentralProtocol::RESULT);
+			if (!ReplyBody) {
+				return Status::COMMAND_FAILED;
+			}
+			const auto DeviceStatus =
+				HasError ? ReplyBody : ReplyBody->getObject(uCentralProtocol::STATUS);
 			if (!DeviceStatus) {
 				return Status::COMMAND_FAILED;
 			}
-			const auto Code = DeviceStatus->get(RPCError ? "code" : uCentralProtocol::ERROR);
-			if (Code.isInteger() && !Code.isBoolean() &&
-				!(Code.isSigned() && Code.convert<std::int64_t>() < 0)) {
-				Command.ErrorCode = Code.convert<std::uint64_t>();
-			} else if (!RPCError) {
+			const auto Code = DeviceStatus->get(HasError ? "code" : uCentralProtocol::ERROR);
+			const auto Message = DeviceStatus->get(HasError ? "message" : uCentralProtocol::TEXT);
+			if (!Code.isInteger() || Code.isBoolean() || (HasError && !Message.isString())) {
 				return Status::COMMAND_FAILED;
 			}
-			if (RPCError && Command.ErrorCode == 0) {
+			const bool NegativeCode = Code.isSigned() && Code.convert<std::int64_t>() < 0;
+			if (!HasError && NegativeCode) {
+				return Status::COMMAND_FAILED;
+			}
+			if (!NegativeCode) {
+				Command.ErrorCode = Code.convert<std::uint64_t>();
+			}
+			if (HasError && Command.ErrorCode == 0) {
 				Command.ErrorCode = 1;
 			}
-			const auto Message = DeviceStatus->get(RPCError ? "message" : uCentralProtocol::TEXT);
 			Command.ErrorText = Message.isString() ? Message.toString() : "";
 			std::ostringstream ResultText;
-			Result->stringify(ResultText);
+			ReplyBody->stringify(ResultText);
 			Command.Results = ResultText.str();
 			if (Command.ErrorCode == 0) {
 				return Status::COMMAND_COMPLETED;
