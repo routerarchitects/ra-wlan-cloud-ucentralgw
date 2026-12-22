@@ -2923,11 +2923,13 @@ paths:
             a serial number mismatch, or a missing required firmware signature. For online-only requests,
             ErrorDescription starts with '1029:' (OnlyWSSupported) in Kafka mode or with '1033:'
             (DeviceNotConnected) if the device is offline or disconnects before the send is confirmed.
-            A busy device or a pending upgrade returns '1145:' (DeviceIsAlreadyBusy). If an upgrade is
-            pending, ErrorDescription includes its UUID. A sent legacy upgrade with a pending status
-            blocks online-only dispatch until command.timeout expires and the scheduler marks it timedout,
-            or until the existing record is explicitly removed. Verify the previous upgrade's outcome
-            before removing its record. A device rejection or an invalid reply returns
+            A busy device or an unresolved upgrade returns '1145:' (DeviceIsAlreadyBusy).
+            ErrorDescription includes the conflicting command UUID when available. Legacy upgrades with
+            status pending or executed and no completion timestamp block online-only dispatch across
+            reconnects and gateway restarts. The block ends when the command completes, the scheduler
+            marks it timedout based on its submission time and command.timeout, or the record is
+            explicitly removed. Verify the previous upgrade's outcome before removing its record.
+            A device rejection or an invalid reply returns
             a command result with status failed, a positive errorCode, and error details in errorText.
             A positive error code from the device is preserved.
           content:

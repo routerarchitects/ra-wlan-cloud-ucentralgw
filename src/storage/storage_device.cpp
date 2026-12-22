@@ -19,6 +19,7 @@
 #include "FindCountry.h"
 #include "OUIServer.h"
 #include "Poco/Data/RecordSet.h"
+#include "Poco/Data/Transaction.h"
 #include "Poco/Net/IPAddress.h"
 #include "SDKcalls.h"
 #include "SerialNumberCache.h"
@@ -937,7 +938,7 @@ namespace OpenWifi {
 
 	bool Storage::UpdateDevice(Poco::Data::Session &Sess, GWObjects::Device &NewDeviceDetails) {
 		try {
-			Sess.begin();
+			Poco::Data::Transaction Transaction(Sess);
 			Poco::Data::Statement Update(Sess);
 
 			DeviceRecordTuple R;
@@ -949,7 +950,7 @@ namespace OpenWifi {
 			Update << ConvertParams(St2), Poco::Data::Keywords::use(R),
 				Poco::Data::Keywords::use(NewDeviceDetails.SerialNumber);
 			Update.execute();
-			Sess.commit();
+			Transaction.commit();
 			// GetDevice(NewDeviceDetails.SerialNumber,NewDeviceDetails);
 			return true;
 		} catch (const Poco::Exception &E) {

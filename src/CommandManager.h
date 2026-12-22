@@ -70,7 +70,7 @@ namespace OpenWifi {
 
 		[[nodiscard]] CommandReservation ReserveCommand(const std::string &SerialNumber,
 			const std::string &UUID, APCommands::Commands Command, std::string &BusyUUID,
-			APCommands::Commands &BusyCommand, bool CheckPendingUpgrade = false);
+			APCommands::Commands &BusyCommand, bool CheckUnresolvedUpgrade = false);
 
 		struct CommandInfo {
 			std::uint64_t Id = 0;

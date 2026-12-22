@@ -22,6 +22,7 @@
 #include "Poco/Event.h"
 #include "Poco/JSON/Parser.h"
 #include "Poco/Message.h"
+#include "Poco/Process.h"
 #include "Poco/TemporaryFile.h"
 #include "Poco/Thread.h"
 #include "Poco/URI.h"
@@ -110,6 +111,14 @@ namespace {
 			ProcessWebSocketPayload(framePayload.str());
 		}
 
+		void ReportConnect(std::uint64_t configuration) {
+			Report("connect", configuration, R"(,"firmware":"test-firmware","capabilities":{"platform":"ap"})");
+		}
+
+		void ReportState(std::uint64_t configuration) {
+			Report("state", configuration, R"(,"state":{"unit":{"uptime":42}})");
+		}
+
 		void Disconnect() {
 			if (&Server_ != AP_KAFKA_Server()) {
 				Server_.EndSession(State_.sessionId, SerialNumberInt_);
@@ -132,6 +141,15 @@ namespace {
 		}
 
 	  private:
+		void Report(const std::string &method, std::uint64_t configuration, const std::string &params) {
+			if (!DbSession_) {
+				DbSession_ = std::make_shared<LockedDbSession>();
+			}
+			ProcessWebSocketPayload(R"({"jsonrpc":"2.0","method":")" + method +
+									R"(","params":{"serial":")" + SerialNumber_ +
+									R"(","uuid":)" + std::to_string(configuration) + params + "}}");
+		}
+
 		AP_Server &Server_;
 		FirstSend Action_;
 		std::string Reply_;
@@ -223,16 +241,26 @@ namespace {
 		Gateway() {
 			Check(StorageService()->Start() == 0, "could not start SQLite storage");
 			Check(CommandManager()->Start() == 0, "could not start the command manager");
+			const auto deadline = std::chrono::steady_clock::now() + 5s;
+			while (!CommandManager()->Running()) {
+				Check(std::chrono::steady_clock::now() < deadline, "command manager did not start");
+				Poco::Thread::sleep(10);
+			}
 		}
 
 		std::shared_ptr<TestConnection> Connect(const std::string &serial, Send action = Send::Confirm,
-												const std::string &reply = Ack) {
+												const std::string &reply = Ack,
+												std::optional<std::uint64_t> configuration = std::nullopt) {
 			auto &server = *GetAPServer();
 			const auto id = Utils::SerialNumberToInt(serial);
 			auto connection = std::make_shared<TestConnection>(serial, server, action, reply);
 			Connections_.push_back(connection);
 			server.AddConnection(connection);
-			server.StartSession(id, id);
+			if (configuration) {
+				connection->ReportConnect(*configuration);
+			} else {
+				server.StartSession(id, id);
+			}
 			return connection;
 		}
 
@@ -241,6 +269,7 @@ namespace {
 			for (const auto &connection : Connections_) {
 				connection->Disconnect();
 			}
+			Connections_.clear();
 			StorageService()->Stop();
 		}
 
@@ -266,6 +295,20 @@ namespace {
 		device.restrictionDetails.upgrade = requiresSignature;
 		device.restrictionDetails.key_info.vendor = "unknown-test-vendor";
 		Check(StorageService()->CreateDevice(device), "could not create test device " + serial);
+	}
+
+	GWObjects::Device DeviceRecord(const std::string &serial) {
+		GWObjects::Device device;
+		Check(StorageService()->GetDevice(serial, device), "could not read test device " + serial);
+		return device;
+	}
+
+	void RunScheduler() {
+		Worker scheduler([] {
+			Poco::Timer timer;
+			CommandManager()->onCommandRunnerTimer(timer);
+		});
+		scheduler.Finish();
 	}
 
 	struct HttpResponse {
@@ -448,14 +491,7 @@ namespace {
 		Check(StorageService()->AddCommand(legacy.SerialNumber, legacy, pending),
 			  "could not seed a sent legacy upgrade awaiting expiry");
 
-		const auto runScheduler = [] {
-			Worker scheduler([] {
-				Poco::Timer timer;
-				CommandManager()->onCommandRunnerTimer(timer);
-			});
-			scheduler.Finish();
-		};
-		runScheduler();
+		RunScheduler();
 		const auto busy = ExpectGatewayError(Upgrade(serial, OnlineOnly), 1145);
 		const auto beforeExpiry = CommandRecord(legacy.UUID);
 		Check(busy.find(legacy.UUID) != std::string::npos && beforeExpiry.Status == "pending" &&
@@ -466,7 +502,7 @@ namespace {
 		legacy.Executed = legacy.Submitted;
 		Check(StorageService()->AddCommand(legacy.SerialNumber, legacy, pending),
 			  "could not age the sent legacy upgrade past command.timeout");
-		runScheduler();
+		RunScheduler();
 		Check(CommandRecord(legacy.UUID).Status == "timedout" && connection->FrameCount() == 0,
 			  "scheduler must time out the legacy record without resending it");
 
@@ -474,6 +510,57 @@ namespace {
 		ExpectUpgradeResult(upgrade, connection->WaitForFrame(), "completed");
 		Check(connection->FrameCount() == 1 && CommandHistory(serial).size() == 2,
 			  "online-only upgrade must be admitted after expiry and keep both history entries");
+	}
+
+	std::shared_ptr<TestConnection> ExpectUnresolvedScheduledUpgrade(
+			Gateway &gateway, const std::string &serial, const std::string &uuid, std::uint64_t reportedConfiguration) {
+		auto connection = gateway.Connect(serial, Send::Confirm, Ack, reportedConfiguration);
+		Check(!CommandManager()->IsCommandRunning(uuid), "the old session must have no outstanding RPC");
+		const auto busy = ExpectGatewayError(Upgrade(serial, OnlineOnly), 1145);
+		const auto history = CommandHistory(serial);
+		Check(busy.find(uuid) != std::string::npos && connection->FrameCount() == 0 &&
+				  history.size() == 1 && history.front().UUID == uuid && history.front().Status == "executed" &&
+				  history.front().Executed > 0 && history.front().Completed == 0,
+			  "the stored scheduled upgrade must block dispatch without a new frame or history record");
+		return connection;
+	}
+
+	void TestScheduledUpgradeSurvivesReconnectAndRestart(Gateway &gateway, const std::string &executable,
+														  const std::string &config, const std::string &dbPath) {
+		const std::string serial = "020000000111";
+		CreateDevice(serial);
+		auto uuid = ExpectPending(Upgrade(serial), 0);
+		auto first = gateway.Connect(serial, Send::Confirm, "");
+		RunScheduler();
+		const auto record = CommandRecord(uuid);
+		Check(first->FrameCount() == 1 && CommandManager()->IsCommandRunning(uuid) &&
+				  record.Status == "executed" && record.Executed > 0 && record.Completed == 0,
+			  "the scheduler must transmit the legacy upgrade and leave its acknowledgement outstanding");
+
+		first->Disconnect();
+		const auto configuration = DeviceRecord(serial).UUID;
+		auto reconnected = ExpectUnresolvedScheduledUpgrade(gateway, serial, uuid, configuration);
+		auto child = Poco::Process::launch(executable,
+			{"--check-scheduled-upgrade-after-restart", config, serial, uuid, std::to_string(configuration)});
+		Check(child.wait() == 0, "a fresh gateway must reject the second dispatch using the original database");
+
+		const std::string otherSerial = "020000000119";
+		CreateDevice(otherSerial);
+		auto other = gateway.Connect(otherSerial);
+		const auto otherUpgrade = Upgrade(otherSerial, OnlineOnly);
+		ExpectUpgradeResult(otherUpgrade, other->WaitForFrame(), "completed");
+
+		Poco::Data::Session session("SQLite", dbPath);
+		auto older = Utils::Now() - CommandManager()->CommandTimeout() - 1;
+		session << "UPDATE CommandList SET Submitted=? WHERE UUID=?", Poco::Data::Keywords::use(older),
+			Poco::Data::Keywords::use(uuid), Poco::Data::Keywords::now;
+		RunScheduler();
+		Check(CommandRecord(uuid).Status == "timedout" && first->FrameCount() == 1 && reconnected->FrameCount() == 0,
+			  "scheduler cleanup must expire the unresolved upgrade");
+		const auto upgrade = Upgrade(serial, OnlineOnly);
+		ExpectUpgradeResult(upgrade, reconnected->WaitForFrame(), "completed");
+		Check(reconnected->FrameCount() == 1 && CommandHistory(serial).size() == 2,
+			  "expiry must admit one new dispatch and retain the original record");
 	}
 
 	void TestInvalidOptions(Gateway &gateway) {
@@ -557,6 +644,146 @@ namespace {
 	}
 
 	const std::string ConfigureOptions = R"(,"UUID":1,"configuration":"{\"uuid\":1}")";
+
+	void TestAutomaticConfigureDeferral(Gateway &gateway) {
+		struct Scenario {
+			const char *serial;
+			bool reconnect;
+			bool converged;
+		};
+		for (const auto &scenario : {Scenario{"020000000112", false, false},
+									 Scenario{"020000000113", true, false},
+									 Scenario{"020000000114", false, true}}) {
+			const std::string serial = scenario.serial;
+			CreateDevice(serial);
+			auto desired = DeviceRecord(serial);
+			const auto reported = desired.UUID + 1;
+			desired.pendingUUID = desired.UUID + 10;
+			Check(StorageService()->UpdateDevice(desired), "could not seed the existing pending configuration");
+			auto original = gateway.Connect(serial, Send::Hold, "");
+			HttpResponse upgrade;
+			Worker request([&] { upgrade = Upgrade(serial, OnlineOnly); });
+			const auto upgradeFrame = original->WaitForFrame();
+
+			auto connection = original;
+			if (scenario.reconnect) {
+				original->Disconnect();
+				connection = gateway.Connect(serial, Send::Confirm, Ack, reported);
+			} else {
+				connection->ReportState(reported);
+			}
+			const auto frameCount = scenario.reconnect ? 0u : 1u;
+			GWObjects::ConnectionState state;
+			Check(connection->GetState(state) && state.UUID == reported &&
+					  (scenario.reconnect ? state.Firmware == "test-firmware" : state.uptime == 42),
+				  "deferral must preserve the AP-reported configuration and normal event processing");
+			const auto deferred = DeviceRecord(serial);
+			Check(connection->FrameCount() == frameCount && CommandHistory(serial).empty() &&
+					  deferred.UUID == desired.UUID && deferred.Configuration == desired.Configuration &&
+					  deferred.pendingUUID == desired.pendingUUID && state.PendingUUID == 0,
+				  "busy reconciliation must preserve desired and pending configuration without a new command");
+
+			desired.UUID += 2;
+			desired.Configuration = R"({"uuid":)" + std::to_string(desired.UUID) + "}";
+			Check(StorageService()->UpdateDevice(desired), "could not update the desired configuration during deferral");
+			if (scenario.converged) {
+				connection->ReportState(desired.UUID);
+				Check(DeviceRecord(serial).pendingUUID == 0 && connection->FrameCount() == frameCount,
+					  "a matching state report must still clear pending configuration while busy");
+			}
+			if (!scenario.reconnect) {
+				original->Respond(upgradeFrame);
+			}
+			original->Release();
+			request.Finish();
+			ExpectUpgradeResult(upgrade, upgradeFrame, scenario.reconnect ? "timedout" : "completed");
+
+			connection->ReportState(scenario.converged ? desired.UUID : reported);
+			if (scenario.converged) {
+				Check(connection->FrameCount() == frameCount && CommandHistory(serial).size() == 1,
+					  "an AP that has converged must receive no automatic configure");
+			} else {
+				const auto frame = connection->WaitForFrame(frameCount);
+				const auto config = frame.payload->getObject("params")->getObject("config");
+				Check(connection->FrameCount() == frameCount + 1 &&
+						  frame.payload->getValue<std::string>("method") == "configure" &&
+						  config->getValue<std::uint64_t>("uuid") == desired.UUID &&
+						  DeviceRecord(serial).pendingUUID == desired.UUID && CommandHistory(serial).size() == 2,
+					  "the next event must send one configure with the latest desired configuration");
+			}
+		}
+	}
+
+	void TestAutomaticConfigureAdmission(Gateway &gateway) {
+		const std::string serial = "020000000115";
+		CreateDevice(serial);
+		const auto reported = DeviceRecord(serial).UUID - 1;
+		auto connection = gateway.Connect(serial, Send::Confirm, "");
+		PauseAtLog pause(connection->Logger(), "CFG-UPGRADE(");
+		Worker configure([&] { connection->ReportState(reported); });
+		pause.Wait();
+		const auto beforeRegistration = Upgrade(serial, OnlineOnly);
+		const auto framesBeforeRegistration = connection->FrameCount();
+
+		const std::string otherSerial = "020000000116";
+		CreateDevice(otherSerial);
+		auto otherConnection = gateway.Connect(otherSerial);
+		const auto otherUpgrade = Upgrade(otherSerial, OnlineOnly);
+		pause.Resume();
+		configure.Finish();
+
+		const auto frame = connection->WaitForFrame();
+		const auto history = CommandHistory(serial);
+		Check(history.size() == 1 && history.front().Command == "configure",
+			  "automatic configure must have one history record");
+		const auto &configureRecord = history.front();
+		const auto whileOutstanding = Upgrade(serial, OnlineOnly);
+		const auto details = "UUID=" + configureRecord.UUID + " Command=configure";
+		Check(ExpectGatewayError(beforeRegistration, 1145).find(details) != std::string::npos &&
+				  ExpectGatewayError(whileOutstanding, 1145).find(details) != std::string::npos &&
+				  framesBeforeRegistration == 0 && connection->FrameCount() == 1,
+			  "the same configure must block upgrade before registration and while outstanding");
+		ExpectUpgradeResult(otherUpgrade, otherConnection->WaitForFrame(), "completed");
+		connection->Respond(frame);
+		WaitForCommandStatus(configureRecord.UUID, "completed");
+		const auto upgrade = Upgrade(serial, OnlineOnly);
+		ExpectUpgradeResult(upgrade, connection->WaitForFrame(1), "completed");
+	}
+
+	void TestAutomaticConfigureFailureReleasesReservation(Gateway &gateway, const std::string &dbPath) {
+		const std::string storageFailure = "020000000117";
+		CreateDevice(storageFailure);
+		auto stored = gateway.Connect(storageFailure);
+		Poco::Data::Session session("SQLite", dbPath);
+		session << "CREATE TRIGGER fail_automatic_configure BEFORE INSERT ON CommandList WHEN NEW.Command='configure' "
+				   "BEGIN SELECT RAISE(ABORT, 'simulated automatic configure history failure'); END;",
+			Poco::Data::Keywords::now;
+		stored->ReportState(DeviceRecord(storageFailure).UUID - 1);
+		Check(stored->FrameCount() == 0 && CommandHistory(storageFailure).empty() &&
+				  DeviceRecord(storageFailure).pendingUUID == 0,
+			  "failed history storage must leave the configuration eligible for reconciliation");
+		session << "DROP TRIGGER fail_automatic_configure", Poco::Data::Keywords::now;
+		session << "CREATE TRIGGER fail_configure_state BEFORE UPDATE ON Devices WHEN NEW.pendingUUID <> 0 "
+				   "BEGIN SELECT RAISE(ABORT, 'simulated pending configuration write failure'); END;",
+			Poco::Data::Keywords::now;
+		stored->ReportState(DeviceRecord(storageFailure).UUID - 1);
+		Check(stored->FrameCount() == 0 && CommandHistory(storageFailure).empty() &&
+				  DeviceRecord(storageFailure).pendingUUID == 0,
+			  "failed pending state storage must remove the unsent command and leave the device unchanged");
+		session << "DROP TRIGGER fail_configure_state", Poco::Data::Keywords::now;
+		const auto afterStorageFailure = Upgrade(storageFailure, OnlineOnly);
+		ExpectUpgradeResult(afterStorageFailure, stored->WaitForFrame(), "completed");
+
+		const std::string sendFailure = "020000000118";
+		CreateDevice(sendFailure);
+		auto disconnected = gateway.Connect(sendFailure, Send::Disconnect);
+		const auto desired = DeviceRecord(sendFailure).UUID;
+		disconnected->ReportState(desired - 1);
+		Check(disconnected->FrameCount() == 1, "the first configure must reach the simulated send failure");
+		auto reconnected = gateway.Connect(sendFailure);
+		const auto afterSendFailure = Upgrade(sendFailure, OnlineOnly);
+		ExpectUpgradeResult(afterSendFailure, reconnected->WaitForFrame(), "completed");
+	}
 
 	void TestRESTConfigureAdmission(Gateway &gateway) {
 		const std::string serial = "020000000108";
@@ -663,18 +890,21 @@ namespace {
 		CreateDevice(serial);
 		auto connection = gateway.Connect(serial);
 		GWObjects::CommandDetails legacy;
-		// An executed upgrade is still in history and is ineligible for scheduling.
+		// A legacy timeout can leave Completed unset, so it still exercises history preservation.
 		legacy.UUID = "556d551c-1bf0-4b61-a854-7d2ac07f0089";
 		legacy.SerialNumber = serial;
 		legacy.Command = "upgrade";
+		legacy.Submitted = Utils::Now();
 		Check(StorageService()->AddCommand(legacy.SerialNumber, legacy,
 										   Storage::CommandExecutionType::COMMAND_EXECUTED),
 			  "could not seed an executed legacy upgrade");
 
+		Check(StorageService()->SetCommandTimedOut(legacy.UUID), "could not time out the legacy upgrade");
+		const auto expired = CommandRecord(legacy.UUID);
 		const auto response = Upgrade(serial, OnlineOnly + When(0));
 		ExpectUpgradeResult(response, connection->WaitForFrame(), "completed");
 		const auto prior = CommandRecord(legacy.UUID);
-		Check(prior.Status == "executed" && prior.Executed == legacy.Executed && prior.Completed == 0 &&
+		Check(prior.Status == "timedout" && prior.Executed == expired.Executed && prior.Completed == 0 &&
 				  CommandHistory(serial).size() == 2 && connection->FrameCount() == 1,
 			  "acknowledged upgrade must preserve the earlier legacy upgrade");
 	}
@@ -844,10 +1074,23 @@ namespace {
 			  "legacy command persistence failure must still return HTTP 500");
 	}
 
+	void InitializeGateway(const std::string &config) {
+		auto app = Daemon();
+		app->handleConfig("file", config);
+		app->StartEverything(*app);
+	}
+
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
 	try {
+		if (argc == 6 && std::string(argv[1]) == "--check-scheduled-upgrade-after-restart") {
+			InitializeGateway(argv[2]);
+			Gateway gateway;
+			ExpectUnresolvedScheduledUpgrade(gateway, argv[3], argv[4], std::stoull(argv[5]));
+			return 0;
+		}
+
 		Poco::TemporaryFile directory;
 		std::filesystem::create_directories(directory.path());
 		const auto config = directory.path() + "/test.properties";
@@ -865,18 +1108,15 @@ int main() {
 			std::ofstream registry(directory.path() + "/registry.json");
 			registry << R"({"script_db_initialized":true})";
 		}
-		auto app = Daemon();
-		app->handleConfig("file", config);
-		app->StartEverything(*app);
-
+		InitializeGateway(config);
 		Gateway gateway;
-		const auto deadline = std::chrono::steady_clock::now() + 5s;
-		while (!CommandManager()->Running()) {
-			Check(std::chrono::steady_clock::now() < deadline, "command manager did not start");
-			Poco::Thread::sleep(10);
-		}
 
+		const auto dbPath = directory.path() + "/test.db";
+		TestScheduledUpgradeSurvivesReconnectAndRestart(gateway, argv[0], config, dbPath);
 		TestSchedulerOverlap(gateway);
+		TestAutomaticConfigureDeferral(gateway);
+		TestAutomaticConfigureAdmission(gateway);
+		TestAutomaticConfigureFailureReleasesReservation(gateway, dbPath);
 		TestRESTConfigureAdmission(gateway);
 		TestScheduledConfigureAdmission(gateway);
 		TestOfflineAndLegacyQueue();
@@ -893,7 +1133,7 @@ int main() {
 		TestAcknowledgementPreservesHistory(gateway);
 		TestOverlappingRequests(gateway);
 		TestAcknowledgementTimeout(gateway);
-		TestPersistenceFailurePreservesAck(gateway, directory.path() + "/test.db");
+		TestPersistenceFailurePreservesAck(gateway, dbPath);
 	} catch (const Poco::Exception &e) {
 		std::cerr << e.displayText() << '\n';
 		return 1;

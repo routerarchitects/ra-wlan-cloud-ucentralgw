@@ -238,12 +238,12 @@ namespace OpenWifi {
 		return false;
 	}
 
-	bool Storage::GetPendingUpgradeUUID(const std::string &SerialNumber, std::string &UUID) {
+	bool Storage::GetUnresolvedUpgradeUUID(const std::string &SerialNumber, std::string &UUID) {
 		try {
 			Poco::Data::Session Sess = Pool_->get();
 			Poco::Data::Statement Select(Sess);
 			std::string Query{"SELECT UUID FROM CommandList WHERE SerialNumber=? AND "
-							  "Command='upgrade' AND Status='pending' AND Completed=0 "
+								  "Command='upgrade' AND Status IN ('pending', 'executed') AND Completed=0 "
 							  "ORDER BY Submitted ASC, UUID ASC"};
 			auto Serial = SerialNumber;
 			UUID.clear();

@@ -16,6 +16,7 @@
 
 namespace OpenWifi {
 	bool AP_Connection::LookForUpgrade(Poco::Data::Session &Session, const uint64_t UUID, uint64_t &UpgradedUUID) {
+		UpgradedUUID = UUID;
 
 		//	A UUID of zero means ignore updates for that connection.
 		if (UUID == 0)
@@ -23,7 +24,6 @@ namespace OpenWifi {
 
 		uint64_t GoodConfig = GetCurrentConfigurationID(SerialNumberInt_);
 		if (GoodConfig && (GoodConfig == UUID || GoodConfig == State_.PendingUUID)) {
-			UpgradedUUID = UUID;
 			State_.PendingUUID = 0;
 			return false;
 		}
@@ -35,7 +35,6 @@ namespace OpenWifi {
 
 		if(State_.PendingUUID!=0 && UUID==State_.PendingUUID) {
 			//	so we sent an upgrade to a device, and now it is completing now...
-			UpgradedUUID = UUID;
 			StorageService()->CompleteDeviceConfigurationChange(Session, SerialNumber_);
 			State_.PendingUUID = 0;
 			return true;
@@ -55,7 +54,6 @@ namespace OpenWifi {
 
 
 		if (D.UUID == UUID) {
-			D.UUID = UpgradedUUID = UUID;
 			State_.PendingUUID = D.pendingUUID = 0;
 			D.pendingConfiguration.clear();
 			D.pendingConfigurationCmd.clear();
@@ -65,22 +63,28 @@ namespace OpenWifi {
 			return false;
 		}
 
+		GWObjects::CommandDetails Cmd;
+		Cmd.UUID = MicroServiceCreateUUID();
+		std::string BusyUUID;
+		auto BusyCommand = APCommands::Commands::unknown;
+		auto Reservation = CommandManager()->ReserveCommand(
+			SerialNumber_, Cmd.UUID, APCommands::Commands::configure, BusyUUID, BusyCommand);
+		if (!Reservation) {
+			return false;
+		}
+
 		if (UUID > D.UUID) {
 			//	so we have a problem, the device has a newer config than we have. So we need to
 			// 	make sure our config 	is newer.
 			D.UUID = UUID + 2;
-			UpgradedUUID = D.UUID;
 //			std::cout << __LINE__ << ": " << SerialNumber_  << "  GoodConfig: " << GoodConfig << "   UUID:" << UUID << "  Pending:" << State_.PendingUUID << std::endl;
 		}
 
 		Cfg.SetUUID(D.UUID);
 		D.Configuration = Cfg.get();
-		D.pendingUUID = State_.PendingUUID = UpgradedUUID = D.UUID;
-		StorageService()->UpdateDevice(Session, D);
+		D.pendingUUID = D.UUID;
 
-		GWObjects::CommandDetails Cmd;
 		Cmd.SerialNumber = SerialNumber_;
-		Cmd.UUID = MicroServiceCreateUUID();
 		Cmd.SubmittedBy = uCentralProtocol::SUBMITTED_BY_SYSTEM;
 		Cmd.Status = uCentralProtocol::PENDING;
 		Cmd.Command = uCentralProtocol::CONFIGURE;
@@ -100,12 +104,23 @@ namespace OpenWifi {
 									 CId_, UUID, D.UUID));
 		bool Sent;
 
-		StorageService()->AddCommand(SerialNumber_, Cmd,
-									 Storage::CommandExecutionType::COMMAND_EXECUTED);
-		CommandManager()->PostCommand(
-			CommandManager()->Next_RPC_ID(), APCommands::to_apcommand(Cmd.Command.c_str()),
-			SerialNumber_, Cmd.Command, Params, Cmd.UUID, Sent, false, false);
+		if (!StorageService()->AddCommand(SerialNumber_, Cmd, Storage::CommandExecutionType::COMMAND_EXECUTED)) {
+			return false;
+		}
+		if (!StorageService()->UpdateDevice(Session, D)) {
+			StorageService()->DeleteCommand(Cmd.UUID);
+			return false;
+		}
 
+		State_.PendingUUID = D.UUID;
+		CommandManager()->PostCommand(
+			CommandManager()->Next_RPC_ID(), APCommands::Commands::configure,
+			SerialNumber_, Cmd.Command, Params, Cmd.UUID, Sent, false, false);
+		if (!Sent) {
+			return false;
+		}
+
+		UpgradedUUID = D.UUID;
 		GWWebSocketNotifications::SingleDeviceConfigurationChange_t Notification;
 		Notification.content.serialNumber = D.SerialNumber;
 		Notification.content.oldUUID = UUID;

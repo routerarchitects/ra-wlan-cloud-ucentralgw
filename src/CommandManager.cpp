@@ -291,7 +291,7 @@ namespace OpenWifi {
 
 	CommandManager::CommandReservation CommandManager::ReserveCommand(
 		const std::string &SerialNumber, const std::string &UUID, APCommands::Commands Command,
-		std::string &BusyUUID, APCommands::Commands &BusyCommand, bool CheckPendingUpgrade) {
+		std::string &BusyUUID, APCommands::Commands &BusyCommand, bool CheckUnresolvedUpgrade) {
 		auto Serial = Utils::SerialNumberToInt(SerialNumber);
 		std::unique_lock Lock(LocalMutex_);
 		if (auto Existing = CommandReservations_.find(Serial); Existing != CommandReservations_.end()) {
@@ -306,8 +306,8 @@ namespace OpenWifi {
 		CommandReservation Reservation(*this, Serial);
 		Lock.unlock();
 
-		if (CheckPendingUpgrade) {
-			if (!StorageService()->GetPendingUpgradeUUID(SerialNumber, BusyUUID)) {
+		if (CheckUnresolvedUpgrade) {
+			if (!StorageService()->GetUnresolvedUpgradeUUID(SerialNumber, BusyUUID)) {
 				return {};
 			}
 			if (!BusyUUID.empty()) {
