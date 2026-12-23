@@ -19,6 +19,7 @@
 #include "FindCountry.h"
 #include "OUIServer.h"
 #include "Poco/Data/RecordSet.h"
+#include "Poco/Data/Transaction.h"
 #include "Poco/Net/IPAddress.h"
 #include "SDKcalls.h"
 #include "SerialNumberCache.h"
@@ -375,7 +376,7 @@ namespace OpenWifi {
 		try {
 
 			GWObjects::Device D;
-			if (!GetDevice(SerialNumber, D))
+			if (!GetDevice(SerialNumber, D) || !D.pendingConfigurationCmd.empty())
 				return false;
 
 			if(!D.pendingConfiguration.empty()) {
@@ -396,19 +397,22 @@ namespace OpenWifi {
 			}
 
 			D.modified = D.LastConfigurationChange = Utils::Now();
-			SetCurrentConfigurationID(Utils::SerialNumberToInt(SerialNumber), D.UUID);
 
 			Session.begin();
 			Poco::Data::Statement Update(Session);
 
 			DeviceRecordTuple R;
 			ConvertDeviceRecord(D, R);
-			const auto St2 = fmt::format(DeviceUpdateSQL, SqlMaxFunction(dbType_));
+			const auto St2 = fmt::format(DeviceUpdateSQL, SqlMaxFunction(dbType_)) +
+				" AND COALESCE(pendingConfigurationCmd,'')=''";
 			Update << ConvertParams(St2), Poco::Data::Keywords::use(R),
 				Poco::Data::Keywords::use(SerialNumber);
-			Update.execute();
+			const auto Updated = Update.execute();
 			Session.commit();
-			return true;
+			if (Updated) {
+				SetCurrentConfigurationID(Utils::SerialNumberToInt(SerialNumber), D.UUID);
+			}
+			return Updated > 0;
 		} catch (const Poco::Exception &E) {
 			Logger().log(E);
 		}
@@ -613,7 +617,8 @@ namespace OpenWifi {
 
 		std::vector<std::string> Statements =
 		{
-			"delete from commandlist using devices where commandlist.serialnumber=devices.serialnumber and devices.simulated=true;",
+			"DELETE FROM CommandList USING Devices WHERE CommandList.SerialNumber=Devices.SerialNumber "
+			"AND Devices.Simulated=true" + CommandDeletionFilter,
 			"delete from healthchecks using devices where healthchecks.serialnumber=devices.serialnumber and devices.simulated=true;",
 			"delete from statistics using devices where statistics.serialnumber=devices.serialnumber and devices.simulated=true;",
 			"delete from devicelogs using devices where devicelogs.serialnumber=devices.serialnumber and devices.simulated=true;",
@@ -775,9 +780,12 @@ namespace OpenWifi {
 				Sess.begin();
 				Poco::Data::Statement Delete(Sess);
 
-				std::string St = fmt::format("DELETE FROM {} WHERE SerialNumber='{}'", tableName, SerialNumber);
+				auto St = fmt::format("DELETE FROM {} WHERE SerialNumber=?", tableName);
+				if (tableName == "CommandList") {
+					St += CommandDeletionFilter;
+				}
 				try {
-					Delete << St;
+					Delete << ConvertParams(St), Poco::Data::Keywords::use(SerialNumber);
 					Delete.execute();
 					Sess.commit();
 				} catch (...) {
@@ -915,6 +923,49 @@ namespace OpenWifi {
 		return false;
 	}
 
+	bool Storage::UpdateAutomaticConfiguration(Poco::Data::Session &Session, GWObjects::Device &Expected,
+											   std::uint64_t TargetUUID, std::string &Configuration,
+											   std::uint64_t PendingUUID) {
+		auto Now = Utils::Now();
+		Poco::Data::Statement Update(Session);
+		const std::string Match =
+			" WHERE SerialNumber=? AND COALESCE(UUID,0)=? AND Configuration=? AND COALESCE(pendingUUID,0)=? "
+			"AND COALESCE(pendingConfiguration,'')='' AND COALESCE(pendingConfigurationCmd,'')=''";
+		const auto SQL = fmt::format(
+			"UPDATE Devices SET UUID=?, Configuration=?, pendingUUID=?, modified={}(COALESCE(modified,0),?)",
+			SqlMaxFunction(dbType_)) + Match;
+		Update << ConvertParams(SQL), Poco::Data::Keywords::use(TargetUUID), Poco::Data::Keywords::use(Configuration),
+			Poco::Data::Keywords::use(PendingUUID), Poco::Data::Keywords::use(Now),
+			Poco::Data::Keywords::use(Expected.SerialNumber), Poco::Data::Keywords::use(Expected.UUID),
+			Poco::Data::Keywords::use(Expected.Configuration), Poco::Data::Keywords::use(Expected.pendingUUID);
+		if (Update.execute() == 1) {
+			return true;
+		}
+		if (dbType_ != mysql || TargetUUID != Expected.UUID || Configuration != Expected.Configuration ||
+			PendingUUID != Expected.pendingUUID) {
+			return false;
+		}
+
+		// MySQL can report no changed rows when the row already holds the requested values.
+		Poco::Data::Statement Select(Session);
+		std::string MatchedSerial;
+		Select << ConvertParams("SELECT SerialNumber FROM Devices" + Match + " FOR UPDATE"),
+			Poco::Data::Keywords::into(MatchedSerial),
+			Poco::Data::Keywords::use(Expected.SerialNumber), Poco::Data::Keywords::use(Expected.UUID),
+			Poco::Data::Keywords::use(Expected.Configuration), Poco::Data::Keywords::use(Expected.pendingUUID);
+		Select.execute();
+		return Select.rowsExtracted() == 1;
+	}
+
+	bool Storage::ClearPendingAutomaticConfiguration(Poco::Data::Session &Session, GWObjects::Device &Expected) {
+		try {
+			return UpdateAutomaticConfiguration(Session, Expected, Expected.UUID, Expected.Configuration, 0);
+		} catch (const Poco::Exception &E) {
+			Logger().log(E);
+			return false;
+		}
+	}
+
 	bool Storage::UpdateDevice(GWObjects::Device &NewDeviceDetails) {
 		try {
 			Poco::Data::Session Sess = Pool_->get();
@@ -937,7 +988,7 @@ namespace OpenWifi {
 
 	bool Storage::UpdateDevice(Poco::Data::Session &Sess, GWObjects::Device &NewDeviceDetails) {
 		try {
-			Sess.begin();
+			Poco::Data::Transaction Transaction(Sess);
 			Poco::Data::Statement Update(Sess);
 
 			DeviceRecordTuple R;
@@ -949,7 +1000,7 @@ namespace OpenWifi {
 			Update << ConvertParams(St2), Poco::Data::Keywords::use(R),
 				Poco::Data::Keywords::use(NewDeviceDetails.SerialNumber);
 			Update.execute();
-			Sess.commit();
+			Transaction.commit();
 			// GetDevice(NewDeviceDetails.SerialNumber,NewDeviceDetails);
 			return true;
 		} catch (const Poco::Exception &E) {

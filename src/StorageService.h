@@ -49,7 +49,8 @@ namespace OpenWifi {
 			COMMAND_TIMEDOUT,
 			COMMAND_FAILED,
 			COMMAND_EXPIRED,
-			COMMAND_EXECUTING
+			COMMAND_EXECUTING,
+			COMMAND_RETRYING
 		};
 
 		inline OpenWifi::ScriptDB &ScriptDB() { return *ScriptDB_; }
@@ -68,6 +69,8 @@ namespace OpenWifi {
 				return "failed";
 			case CommandExecutionType::COMMAND_EXPIRED:
 				return "expired";
+			case CommandExecutionType::COMMAND_RETRYING:
+				return "retrying";
 			case CommandExecutionType::COMMAND_EXECUTING:
 			default:
 				return "executing";
@@ -139,10 +142,25 @@ namespace OpenWifi {
 		bool SetPendingDeviceConfiguration(std::string &SerialNumber, std::string &Configuration,
 										   uint64_t &NewUUID);
 
+		bool QueueConfigureCommand(GWObjects::CommandDetails &Command, const std::string &Configuration,
+								   Poco::JSON::Object &Params);
+		bool StartConfigureDispatch(std::string &CommandUUID);
+		void MarkConfigureSent(std::string &CommandUUID);
+		void ResolveConfigureAcknowledgement(const std::string &SerialNumber, const std::string &CommandUUID,
+											std::uint64_t TargetUUID, bool Applied, bool ReportedSerial);
+		// Runs inside the automatic reconciliation transaction. Returns true when dispatch may proceed.
+		bool ReconcilePendingConfiguration(Poco::Data::Session &Session, GWObjects::Device &Device,
+										   std::uint64_t ReportedUUID, std::uint64_t Timeout);
+
 		bool RollbackDeviceConfigurationChange(std::string &SerialNumber);
 		bool CompleteDeviceConfigurationChange(Poco::Data::Session &Session,
 											   std::string &SerialNumber);
 		bool CompleteDeviceConfigurationChange(std::string &SerialNumber);
+		bool ClearPendingAutomaticConfiguration(Poco::Data::Session &Session, GWObjects::Device &Expected);
+		// Stages both writes in the caller's transaction.
+		bool SaveAutomaticConfigure(Poco::Data::Session &Session, GWObjects::Device &Expected,
+									std::uint64_t TargetUUID, std::string &Configuration,
+									GWObjects::CommandDetails &Command);
 		bool CreateDevice(LockedDbSession &Session, GWObjects::Device &);
 		bool CreateDevice(GWObjects::Device &);
 		bool CreateDefaultDevice(Poco::Data::Session &Session, std::string &SerialNumber,
@@ -235,7 +253,8 @@ namespace OpenWifi {
 		bool DefaultFirmwareAlreadyExists(std::string &Name);
 
 		bool AddCommand(std::string &SerialNumber, GWObjects::CommandDetails &Command,
-						CommandExecutionType Type);
+						CommandExecutionType Type, bool ConfirmedDispatch = false);
+		bool GetUnresolvedUpgradeUUID(const std::string &SerialNumber, bool OnlineOnly, std::string &UUID);
 		bool GetCommands(std::string &SerialNumber, uint64_t FromDate, uint64_t ToDate,
 						 uint64_t Offset, uint64_t HowMany,
 						 std::vector<GWObjects::CommandDetails> &Commands);
@@ -244,7 +263,8 @@ namespace OpenWifi {
 									std::vector<GWObjects::CommandDetails> &Commands);
 		bool UpdateCommand(std::string &UUID, GWObjects::CommandDetails &Command);
 		bool GetCommand(const std::string &UUID, GWObjects::CommandDetails &Command);
-		bool DeleteCommand(std::string &UUID);
+		enum class CommandDeletion { Deleted, Protected, Failed };
+		CommandDeletion DeleteCommand(const GWObjects::CommandDetails &Command);
 		bool GetReadyToExecuteCommands(uint64_t Offset, uint64_t HowMany,
 									   std::vector<GWObjects::CommandDetails> &Commands);
 		bool CommandExecuted(std::string &UUID);
@@ -264,6 +284,9 @@ namespace OpenWifi {
 		bool GetNewestCommands(std::string &SerialNumber, uint64_t HowMany,
 							   std::vector<GWObjects::CommandDetails> &Commands);
 		bool SetCommandExecuted(std::string &CommandUUID);
+		// Returns true only when the validated command was claimed for dispatch.
+		bool PrepareUpgradeDispatch(GWObjects::CommandDetails &Command, bool ValidParameters);
+		void RetryUpgradeDispatch(std::string &CommandUUID);
 		bool SetCommandTimedOut(std::string &CommandUUID);
 		bool SetCommandStatus(std::string &CommandUUID, std::uint64_t Error, const char *ErrorText);
 
@@ -326,6 +349,23 @@ namespace OpenWifi {
 		inline Poco::Data::Session StartSession() { return Pool_->get(); }
 
 	  private:
+		// Pending upgrades block online-only admission even before their scheduled send.
+		inline static const std::string UnresolvedUpgrade =
+			"Command='upgrade' AND Status IN ('pending', 'executed', 'retrying') AND Completed=0";
+		// Only a never-claimed pending upgrade can be canceled or replaced by a legacy request.
+		inline static const std::string UnresolvedUpgradeAttempt =
+			UnresolvedUpgrade + " AND (Status<>'pending' OR Executed>0)";
+		inline static const std::string CommandDeletionFilter =
+			" AND NOT COALESCE((" + UnresolvedUpgradeAttempt + "), FALSE)";
+		bool ReadCommandRecord(Poco::Data::Session &Session, const std::string &UUID,
+							   GWObjects::CommandDetails &Command, bool LockRow = false);
+		bool FinishPendingConfiguration(Poco::Data::Session &Session, GWObjects::Device &Device, bool Applied);
+		void ClearQueuedConfigureOwner(Poco::Data::Session &Session, std::string &SerialNumber, std::string &UUID);
+
+		void InsertCommandRecord(Poco::Data::Session &Session, const GWObjects::CommandDetails &Command);
+		bool UpdateAutomaticConfiguration(Poco::Data::Session &Session, GWObjects::Device &Expected,
+										  std::uint64_t TargetUUID, std::string &Configuration,
+										  std::uint64_t PendingUUID);
 		std::unique_ptr<OpenWifi::ScriptDB> ScriptDB_;
 	};
 

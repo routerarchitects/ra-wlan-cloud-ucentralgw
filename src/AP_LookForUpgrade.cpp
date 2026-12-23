@@ -12,110 +12,146 @@
 #include "framework/MicroServiceFuncs.h"
 #include "framework/ow_constants.h"
 #include <fmt/format.h>
-#include <Poco/JSON/Parser.h>
+#include <Poco/Data/Transaction.h>
 
 namespace OpenWifi {
+	namespace {
+		bool HasPendingConfiguration(const GWObjects::Device &Device) {
+			return !Device.pendingConfiguration.empty() || !Device.pendingConfigurationCmd.empty();
+		}
+
+		bool CanReconcileConfiguration(const GWObjects::Device &Device) {
+			// A switch without a real configuration cannot be reconciled.
+			return Device.DeviceType != Platforms::SWITCH || Device.Configuration.size() >= 20;
+		}
+
+		std::uint64_t ConfigurationUUID(const GWObjects::Device &Device) {
+			return Device.UUID ? Device.UUID : Config::Config(Device.Configuration).UUID();
+		}
+	}
+
 	bool AP_Connection::LookForUpgrade(Poco::Data::Session &Session, const uint64_t UUID, uint64_t &UpgradedUUID) {
+		UpgradedUUID = UUID;
 
-		//	A UUID of zero means ignore updates for that connection.
-		if (UUID == 0)
+		// An AP reporting a zero UUID opts out of configuration updates.
+		if (UUID == 0) {
 			return false;
+		}
 
-		uint64_t GoodConfig = GetCurrentConfigurationID(SerialNumberInt_);
-		if (GoodConfig && (GoodConfig == UUID || GoodConfig == State_.PendingUUID)) {
-			UpgradedUUID = UUID;
+		const auto CachedUUID = GetCurrentConfigurationID(SerialNumberInt_);
+		if (!PendingConfigurationCheck_ && CachedUUID && (CachedUUID == UUID || CachedUUID == State_.PendingUUID)) {
 			State_.PendingUUID = 0;
 			return false;
 		}
 
-		GWObjects::Device D;
-		if (!StorageService()->GetDevice(Session,SerialNumber_, D)) {
+		auto Storage = StorageService();
+		GWObjects::Device Device;
+		if (!Storage->GetDevice(Session, SerialNumber_, Device)) {
 			return false;
 		}
 
-		if(State_.PendingUUID!=0 && UUID==State_.PendingUUID) {
-			//	so we sent an upgrade to a device, and now it is completing now...
-			UpgradedUUID = UUID;
-			StorageService()->CompleteDeviceConfigurationChange(Session, SerialNumber_);
+		PendingConfigurationCheck_ = HasPendingConfiguration(Device);
+		if (UUID == State_.PendingUUID && !PendingConfigurationCheck_) {
+			if (Device.pendingUUID == UUID) {
+				Storage->CompleteDeviceConfigurationChange(Session, SerialNumber_);
+			}
 			State_.PendingUUID = 0;
 			return true;
 		}
 
-		// dont upgrade a switch if it does not have a real config. Config will always be more than 20 characters
-		if (D.DeviceType==Platforms::SWITCH && D.Configuration.size()<20) {
+		const auto ClearMatchingConfiguration = [&] {
+			if (!HasPendingConfiguration(Device) && Storage->ClearPendingAutomaticConfiguration(Session, Device)) {
+				State_.PendingUUID = 0;
+				SetCurrentConfigurationID(SerialNumberInt_, UUID);
+			}
+		};
+
+		if (!CanReconcileConfiguration(Device)) {
+			return false;
+		}
+		if (!HasPendingConfiguration(Device) && ConfigurationUUID(Device) == UUID) {
+			ClearMatchingConfiguration();
 			return false;
 		}
 
-		Config::Config Cfg(D.Configuration);
-		//	if this is a broken device (UUID==0) just fix it
-		auto StoredConfigurationUUID = Cfg.UUID();
-		if(D.UUID==0) {
-			D.UUID = StoredConfigurationUUID;
-		}
-
-
-		if (D.UUID == UUID) {
-			D.UUID = UpgradedUUID = UUID;
-			State_.PendingUUID = D.pendingUUID = 0;
-			D.pendingConfiguration.clear();
-			D.pendingConfigurationCmd.clear();
-			StorageService()->UpdateDevice(Session, D);
-			SetCurrentConfigurationID(SerialNumberInt_, UUID);
-//			std::cout << __LINE__ << ": " << SerialNumber_ << "  GoodConfig: " << GoodConfig << "   UUID:" << UUID << "  Pending:" << State_.PendingUUID << std::endl;
+		poco_debug(Logger_, fmt::format("CFG-RECONCILE({}): Reported UUID {} needs reconciliation.", CId_, UUID));
+		GWObjects::CommandDetails Command;
+		Command.UUID = MicroServiceCreateUUID();
+		std::string BusyUUID;
+		auto BusyCommand = APCommands::Commands::unknown;
+		auto Reservation = CommandManager()->ReserveCommand(
+			SerialNumber_, Command.UUID, APCommands::Commands::configure, BusyUUID, BusyCommand);
+		if (!Reservation) {
 			return false;
 		}
 
-		if (UUID > D.UUID) {
-			//	so we have a problem, the device has a newer config than we have. So we need to
-			// 	make sure our config 	is newer.
-			D.UUID = UUID + 2;
-			UpgradedUUID = D.UUID;
-//			std::cout << __LINE__ << ": " << SerialNumber_  << "  GoodConfig: " << GoodConfig << "   UUID:" << UUID << "  Pending:" << State_.PendingUUID << std::endl;
-		}
-
-		Cfg.SetUUID(D.UUID);
-		D.Configuration = Cfg.get();
-		D.pendingUUID = State_.PendingUUID = UpgradedUUID = D.UUID;
-		StorageService()->UpdateDevice(Session, D);
-
-		GWObjects::CommandDetails Cmd;
-		Cmd.SerialNumber = SerialNumber_;
-		Cmd.UUID = MicroServiceCreateUUID();
-		Cmd.SubmittedBy = uCentralProtocol::SUBMITTED_BY_SYSTEM;
-		Cmd.Status = uCentralProtocol::PENDING;
-		Cmd.Command = uCentralProtocol::CONFIGURE;
-		Poco::JSON::Parser P;
-		auto ParsedConfig = P.parse(D.Configuration).extract<Poco::JSON::Object::Ptr>();
 		Poco::JSON::Object Params;
-		Params.set(uCentralProtocol::SERIAL, SerialNumber_);
-		Params.set(uCentralProtocol::UUID, D.UUID);
-		Params.set(uCentralProtocol::WHEN, 0);
-		Params.set(uCentralProtocol::CONFIG, ParsedConfig);
+		std::uint64_t TargetUUID;
+		try {
+			Poco::Data::Transaction Transaction(Session);
+			if (!Storage->GetDevice(Session, SerialNumber_, Device) || !CanReconcileConfiguration(Device)) {
+				return false;
+			}
+			PendingConfigurationCheck_ = HasPendingConfiguration(Device);
+			if (PendingConfigurationCheck_ &&
+				!Storage->ReconcilePendingConfiguration(Session, Device, UUID, CommandManager()->CommandTimeout())) {
+				Transaction.commit();
+				return false;
+			}
 
-		std::ostringstream O;
-		Poco::JSON::Stringifier::stringify(Params, O);
-		Cmd.Details = O.str();
-		poco_information(Logger_,
-						 fmt::format("CFG-UPGRADE({}): Current ID: {}, newer configuration {}.",
-									 CId_, UUID, D.UUID));
+			const auto CurrentUUID = ConfigurationUUID(Device);
+			if (CurrentUUID == UUID) {
+				Transaction.commit();
+				PendingConfigurationCheck_ = false;
+				ClearMatchingConfiguration();
+				return false;
+			}
+
+			// A replacement must have a higher UUID than the AP's current configuration.
+			TargetUUID = UUID > CurrentUUID ? UUID + 2 : CurrentUUID;
+			auto Configuration = Config::Config(Device.Configuration).to_json();
+			Configuration->set(uCentralProtocol::UUID, TargetUUID);
+			std::ostringstream SerializedConfiguration;
+			Poco::JSON::Stringifier::condense(Configuration, SerializedConfiguration);
+			auto ConfigurationText = SerializedConfiguration.str();
+
+			Params.set(uCentralProtocol::SERIAL, SerialNumber_);
+			Params.set(uCentralProtocol::UUID, TargetUUID);
+			Params.set(uCentralProtocol::WHEN, 0);
+			Params.set(uCentralProtocol::CONFIG, Configuration);
+
+			std::ostringstream SerializedParams;
+			Poco::JSON::Stringifier::stringify(Params, SerializedParams);
+			Command.SerialNumber = SerialNumber_;
+			Command.SubmittedBy = uCentralProtocol::SUBMITTED_BY_SYSTEM;
+			Command.Command = uCentralProtocol::CONFIGURE;
+			Command.Details = SerializedParams.str();
+			if (!Storage->SaveAutomaticConfigure(Session, Device, TargetUUID, ConfigurationText, Command)) {
+				return false;
+			}
+			Transaction.commit();
+		} catch (const Poco::Exception &E) {
+			Logger_.log(E);
+			return false;
+		}
+
+		poco_information(Logger_, fmt::format("CFG-UPGRADE({}): Current ID: {}, newer configuration {}.",
+											   CId_, UUID, TargetUUID));
+		PendingConfigurationCheck_ = false;
+		State_.PendingUUID = TargetUUID;
 		bool Sent;
+		CommandManager()->PostCommand(CommandManager()->Next_RPC_ID(), APCommands::Commands::configure,
+									  SerialNumber_, Command.Command, Params, Command.UUID, Sent, false, false);
+		if (!Sent) {
+			return false;
+		}
 
-		StorageService()->AddCommand(SerialNumber_, Cmd,
-									 Storage::CommandExecutionType::COMMAND_EXECUTED);
-		CommandManager()->PostCommand(
-			CommandManager()->Next_RPC_ID(), APCommands::to_apcommand(Cmd.Command.c_str()),
-			SerialNumber_, Cmd.Command, Params, Cmd.UUID, Sent, false, false);
-
+		UpgradedUUID = TargetUUID;
 		GWWebSocketNotifications::SingleDeviceConfigurationChange_t Notification;
-		Notification.content.serialNumber = D.SerialNumber;
+		Notification.content.serialNumber = Device.SerialNumber;
 		Notification.content.oldUUID = UUID;
 		Notification.content.newUUID = UpgradedUUID;
 		GWWebSocketNotifications::DeviceConfigurationChange(Notification);
-
-//		std::cout << __LINE__ << ": " << SerialNumber_ << "  GoodConfig: " << GoodConfig << "   UUID:" << UUID <<
-//			"  Pending:" << State_.PendingUUID << "  Upgraded:" << UpgradedUUID << std::endl;
-
 		return true;
 	}
-
-}
+} // namespace OpenWifi

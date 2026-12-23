@@ -22,34 +22,111 @@
 #include <GWKafkaEvents.h>
 
 namespace OpenWifi::RESTAPI_RPC {
+	namespace {
+		Storage::CommandExecutionType ReadUpgradeAcknowledgement(
+			const Poco::JSON::Object::Ptr &Reply, GWObjects::CommandDetails &Command) {
+			using Status = Storage::CommandExecutionType;
+			Command.ErrorCode = 1;
+			Command.ErrorText = "Invalid upgrade acknowledgement";
+			const auto Version = Reply->get(uCentralProtocol::JSONRPC);
+			if (!Version.isString() || Version.toString() != uCentralProtocol::JSONRPC_VERSION) {
+				return Status::COMMAND_FAILED;
+			}
+
+			const bool HasError = Reply->has(uCentralProtocol::ERROR);
+			const bool HasResult = Reply->has(uCentralProtocol::RESULT);
+			if (HasError == HasResult) {
+				return Status::COMMAND_FAILED;
+			}
+			const auto ReplyBody =
+				Reply->getObject(HasError ? uCentralProtocol::ERROR : uCentralProtocol::RESULT);
+			if (!ReplyBody) {
+				return Status::COMMAND_FAILED;
+			}
+			const auto DeviceStatus =
+				HasError ? ReplyBody : ReplyBody->getObject(uCentralProtocol::STATUS);
+			if (!DeviceStatus) {
+				return Status::COMMAND_FAILED;
+			}
+			const auto Code = DeviceStatus->get(HasError ? "code" : uCentralProtocol::ERROR);
+			const auto Message = DeviceStatus->get(HasError ? "message" : uCentralProtocol::TEXT);
+			if (!Code.isInteger() || Code.isBoolean() || (HasError && !Message.isString())) {
+				return Status::COMMAND_FAILED;
+			}
+			const bool NegativeCode = Code.isSigned() && Code.convert<std::int64_t>() < 0;
+			if (!HasError && NegativeCode) {
+				return Status::COMMAND_FAILED;
+			}
+			if (!NegativeCode) {
+				Command.ErrorCode = Code.convert<std::uint64_t>();
+			}
+			if (HasError && Command.ErrorCode == 0) {
+				Command.ErrorCode = 1;
+			}
+			Command.ErrorText = Message.isString() ? Message.toString() : "";
+			std::ostringstream ResultText;
+			ReplyBody->stringify(ResultText);
+			Command.Results = ResultText.str();
+			if (Command.ErrorCode == 0) {
+				return Status::COMMAND_COMPLETED;
+			}
+			if (Command.ErrorText.empty()) {
+				Command.ErrorText = "Device rejected the upgrade";
+			}
+			return Status::COMMAND_FAILED;
+		}
+	}
+
 	void SetCommandStatus(GWObjects::CommandDetails &Cmd,
 						  [[maybe_unused]] Poco::Net::HTTPServerRequest &Request,
 						  [[maybe_unused]] Poco::Net::HTTPServerResponse &Response,
 						  RESTAPIHandler *Handler, OpenWifi::Storage::CommandExecutionType Status,
-						  [[maybe_unused]] Poco::Logger &Logger) {
-		if (StorageService()->AddCommand(Cmd.SerialNumber, Cmd, Status)) {
-			Poco::JSON::Object RetObj;
-			Cmd.to_json(RetObj);
-			if (Handler == nullptr) {
-				// nothing to process/return
+						  Poco::Logger &Logger, DispatchPolicy Policy) {
+		// Configure is staged before dispatch. The correlated RPC reply owns its terminal history.
+		const bool Configure = Cmd.Command == uCentralProtocol::CONFIGURE;
+		if (Configure) {
+			Cmd.Status = StorageService()->to_string(Status);
+		}
+		const bool Persisted = Configure || StorageService()->AddCommand(
+			Cmd.SerialNumber, Cmd, Status, Policy == DispatchPolicy::OnlineOnly);
+		if (!Persisted) {
+			Logger.error(fmt::format("{}: Failed to persist {} command status in storage.",
+									 Cmd.UUID, StorageService()->to_string(Status)));
+			if (Policy != DispatchPolicy::OnlineOnly) {
+				if (Handler != nullptr)
+					return Handler->ReturnStatus(Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR);
 				return;
 			}
-			Poco::Net::HTTPResponse::HTTPStatus cmd_status = Poco::Net::HTTPResponse::HTTP_OK;
-            if (Cmd.ErrorCode > 0) {
-				// command returned error
-				cmd_status = Poco::Net::HTTPResponse::HTTP_BAD_REQUEST;
-				if (Cmd.Command == uCentralProtocol::CONFIGURE) {
-					// special handling for configure command
-					if (!Handler->GetBoolParameter("strict", false)) {
-						// in non-strict mode return success for failed configure command
-						cmd_status = Poco::Net::HTTPResponse::HTTP_OK;
-					}
+			if (Cmd.Status.empty()) {
+				Cmd.Status = StorageService()->to_string(Status);
+			}
+			if (Cmd.Completed == 0 &&
+				(Status == Storage::CommandExecutionType::COMMAND_COMPLETED ||
+				 Status == Storage::CommandExecutionType::COMMAND_TIMEDOUT ||
+				 Status == Storage::CommandExecutionType::COMMAND_FAILED ||
+				 Status == Storage::CommandExecutionType::COMMAND_EXPIRED)) {
+				Cmd.Completed = Utils::Now();
+			}
+		}
+		if (Handler == nullptr) {
+			// nothing to process/return
+			return;
+		}
+		Poco::JSON::Object RetObj;
+		Cmd.to_json(RetObj);
+		Poco::Net::HTTPResponse::HTTPStatus cmd_status = Poco::Net::HTTPResponse::HTTP_OK;
+		if (Cmd.ErrorCode > 0) {
+			// command returned error
+			cmd_status = Poco::Net::HTTPResponse::HTTP_BAD_REQUEST;
+			if (Cmd.Command == uCentralProtocol::CONFIGURE) {
+				// special handling for configure command
+				if (!Handler->GetBoolParameter("strict", false)) {
+					// in non-strict mode return success for failed configure command
+					cmd_status = Poco::Net::HTTPResponse::HTTP_OK;
 				}
 			}
-			return Handler->ReturnObject(RetObj, cmd_status);
 		}
-		if (Handler != nullptr)
-			return Handler->ReturnStatus(Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR);
+		return Handler->ReturnObject(RetObj, cmd_status);
 	}
 
 	void WaitForCommand(uint64_t RPCID, APCommands::Commands Command, bool RetryLater,
@@ -57,25 +134,33 @@ namespace OpenWifi::RESTAPI_RPC {
 						Poco::Net::HTTPServerRequest &Request,
 						Poco::Net::HTTPServerResponse &Response,
 						std::chrono::milliseconds WaitTimeInMs, Poco::JSON::Object *ObjectToReturn,
-						RESTAPIHandler *Handler, Poco::Logger &Logger, bool Deferred) {
+						RESTAPIHandler *Handler, Poco::Logger &Logger, bool Deferred,
+						DispatchPolicy Policy) {
 
 		Logger.information(fmt::format("{},{}: New {} command. User={} Serial={} Details={}. ", Cmd.UUID,
 									   RPCID, Cmd.Command, Cmd.SubmittedBy, Cmd.SerialNumber, Cmd.Details));
-		Cmd.Submitted = Utils::Now();
+		if (Command != APCommands::Commands::configure) {
+			Cmd.Submitted = Utils::Now();
+		}
 		Cmd.Executed = 0;
+		const bool OnlineOnly = Policy == DispatchPolicy::OnlineOnly;
 
 		// 	if the command should be executed in the future, or if the device is not connected,
 		// 	then we should just add the command to
 		//	the DB and let it figure out when to deliver the command.
 		auto SerialNumberInt = Utils::SerialNumberToInt(Cmd.SerialNumber);
-		if (Cmd.RunAt || (!GetAPServer()->Connected(SerialNumberInt) && RetryLater)) {
+		const bool Connected = GetAPServer()->Connected(SerialNumberInt);
+		if (OnlineOnly && !Connected) {
+			return Handler->BadRequest(RESTAPI::Errors::DeviceNotConnected);
+		}
+		if (!OnlineOnly && (Cmd.RunAt || (!Connected && RetryLater))) {
 			Logger.information(fmt::format(
 				"{},{}: Command will be run in the future or when device is connected again.",
 				Cmd.UUID, RPCID));
 			SetCommandStatus(Cmd, Request, Response, Handler,
 							 Storage::CommandExecutionType::COMMAND_PENDING, Logger);
 			return;
-		} else if ((!GetAPServer()->Connected(SerialNumberInt) && !RetryLater)) {
+		} else if (!Connected && !RetryLater) {
 			Logger.information(fmt::format(
 				"{},{}: Command canceled. Device is not connected. Command will not be retried.",
 				Cmd.UUID, RPCID));
@@ -83,18 +168,29 @@ namespace OpenWifi::RESTAPI_RPC {
 									Storage::CommandExecutionType::COMMAND_FAILED, Logger);
 		}
 
+		if (Command == APCommands::Commands::configure && !StorageService()->StartConfigureDispatch(Cmd.UUID)) {
+			return Handler->ReturnStatus(Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR);
+		}
+
 		bool Sent;
 		std::chrono::time_point<std::chrono::high_resolution_clock> rpc_submitted =
 			std::chrono::high_resolution_clock::now();
 		std::shared_ptr<CommandManager::promise_type_t> rpc_endpoint =
 			CommandManager()->PostCommand(RPCID, Command, Cmd.SerialNumber, Cmd.Command, Params,
-										  Cmd.UUID, Sent, true, Deferred,WaitTimeInMs);
+										  Cmd.UUID, Sent, true, Deferred, WaitTimeInMs, OnlineOnly);
+
+		if (OnlineOnly && (!Sent || rpc_endpoint == nullptr)) {
+			return Handler->BadRequest(RESTAPI::Errors::DeviceNotConnected);
+		}
 
 		if (RetryLater && (!Sent || rpc_endpoint == nullptr)) {
 			Logger.information(fmt::format("{},{}: Pending completion. Device is not connected.",
 										   Cmd.UUID, RPCID));
 			return SetCommandStatus(Cmd, Request, Response, Handler,
-									Storage::CommandExecutionType::COMMAND_PENDING, Logger);
+									Command == APCommands::Commands::upgrade
+										? Storage::CommandExecutionType::COMMAND_RETRYING
+										: Storage::CommandExecutionType::COMMAND_PENDING,
+									Logger);
 		}
 
 		if (!RetryLater && !Sent) {
@@ -105,15 +201,27 @@ namespace OpenWifi::RESTAPI_RPC {
 									Storage::CommandExecutionType::COMMAND_FAILED, Logger);
 		}
 
+		if (Command == APCommands::Commands::configure) {
+			StorageService()->MarkConfigureSent(Cmd.UUID);
+		}
+
 		Cmd.Executed = Utils::Now();
 
 		Logger.information(fmt::format("{},{}: Command sent.", Cmd.UUID, RPCID));
 		std::future<CommandManager::objtype_t> rpc_future(rpc_endpoint->get_future());
 		auto rpc_result = rpc_future.wait_for(WaitTimeInMs);
+		if (OnlineOnly) {
+			CommandManager()->RemoveOnlineOnlyReply(RPCID);
+		}
 		if (rpc_result == std::future_status::ready) {
 			std::chrono::duration<double, std::milli> rpc_execution_time =
 				std::chrono::high_resolution_clock::now() - rpc_submitted;
 			auto rpc_answer = rpc_future.get();
+			if (OnlineOnly) {
+				Cmd.executionTime = rpc_execution_time.count();
+				const auto Status = ReadUpgradeAcknowledgement(rpc_answer, Cmd);
+				return SetCommandStatus(Cmd, Request, Response, Handler, Status, Logger, Policy);
+			}
 			if (!rpc_answer->has(uCentralProtocol::RESULT) ||
 				!rpc_answer->isObject(uCentralProtocol::RESULT)) {
 				SetCommandStatus(Cmd, Request, Response, Handler,
@@ -213,8 +321,9 @@ namespace OpenWifi::RESTAPI_RPC {
 			}
 
 			//	Add the completed command to the database...
-			StorageService()->AddCommand(Cmd.SerialNumber, Cmd,
-										 Storage::CommandExecutionType::COMMAND_COMPLETED);
+			if (Command != APCommands::Commands::configure) {
+				StorageService()->AddCommand(Cmd.SerialNumber, Cmd, Storage::CommandExecutionType::COMMAND_COMPLETED);
+			}
 
 			if (ObjectToReturn && Handler) {
 				Handler->ReturnObject(*ObjectToReturn);
@@ -227,6 +336,10 @@ namespace OpenWifi::RESTAPI_RPC {
 			Logger.information(
 				fmt::format("{},{}: Completed in {:.3f}ms.", Cmd.UUID, RPCID, Cmd.executionTime));
 			return;
+		}
+		if (OnlineOnly) {
+			return SetCommandStatus(Cmd, Request, Response, Handler,
+									Storage::CommandExecutionType::COMMAND_TIMEDOUT, Logger, Policy);
 		}
 		CommandManager()->RemovePendingCommand(RPCID);
 		if (RetryLater) {
