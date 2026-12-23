@@ -33,6 +33,7 @@
 #include "ConfigurationCache.h"
 #include "Daemon.h"
 #include "RESTAPI/RESTAPI_command.h"
+#include "RESTAPI/RESTAPI_commands.h"
 #include "RESTAPI/RESTAPI_device_commandHandler.h"
 #include "StorageService.h"
 #include "mock_http.h"
@@ -667,6 +668,41 @@ namespace {
 		Check(response.getStatus() == OK, "scheduled configure cancellation must succeed");
 	}
 
+	Poco::Net::HTTPResponse::HTTPStatus BulkDeleteCommands(const std::string &serial, const std::string &dates = "") {
+		Test::MockHTTPServerResponse response;
+		Test::MockHTTPServerRequest request(response, "");
+		request.setMethod(Poco::Net::HTTPRequest::HTTP_DELETE);
+		request.setURI("/api/v1/commands?serialNumber=" + serial + dates);
+		request.set("X-API-KEY", Daemon()->Hash());
+		request.set("X-INTERNAL-NAME", "mango-fms");
+		RESTAPIHandler::BindingMap bindings;
+		Check(RESTAPIHandler::ParseBindings(Poco::URI(request.getURI()).getPath(), RESTAPI_commands::PathName(), bindings),
+			  "bulk command deletion must match the REST route");
+		RESTAPI_GenericServerAccounting accounting;
+		RESTAPI_commands handler(bindings, Poco::Logger::root(), accounting, 1, true);
+		Worker worker([&] { handler.handleRequest(request, response); });
+		worker.Finish();
+		return response.getStatus();
+	}
+
+	std::string SubmittedOn(std::uint64_t submitted) {
+		const auto date = std::to_string(submitted);
+		return "&startDate=" + date + "&endDate=" + date;
+	}
+
+	std::string AddTerminalCommand(const std::string &serial, std::uint64_t submitted,
+								   const std::string &type = "reboot") {
+		GWObjects::CommandDetails entry;
+		entry.UUID = MicroServiceCreateUUID();
+		entry.SerialNumber = serial;
+		entry.Command = type;
+		entry.Submitted = entry.Executed = submitted;
+		Check(StorageService()->AddCommand(entry.SerialNumber, entry,
+										   Storage::CommandExecutionType::COMMAND_COMPLETED, true),
+			  "could not seed completed command history");
+		return entry.UUID;
+	}
+
 	void ExpectCommittedConfiguration(const Frame &frame, const GWObjects::Device &committed) {
 		const auto config = frame.payload->getObject("params")->getObject("config");
 		Check(frame.payload->getValue<std::string>("method") == "configure" &&
@@ -700,8 +736,143 @@ namespace {
 		}
 	}
 
-	void TestCancelAfterSchedulerSelection(Gateway &gateway) {
-		const std::string serial = "020000000136";
+	void TestBulkCancelledConfigureReconciliation(Gateway &gateway) {
+		struct Scenario {
+			const char *serial;
+			bool dateFilter;
+			bool alreadyCurrent;
+		};
+		for (const auto &scenario : {Scenario{"020000000142", false, false},
+									 Scenario{"020000000143", true, false},
+									 Scenario{"020000000144", true, true}}) {
+			const std::string serial = scenario.serial;
+			CreateDevice(serial);
+			const auto committed = DeviceRecord(serial);
+			const auto due = Utils::Now() + 3600;
+			const auto uuid = ExpectPending(Post(serial, "configure", ScheduledOptions + When(due)), due);
+			const auto submitted = CommandRecord(uuid).Submitted;
+			const auto earlier = AddTerminalCommand(serial, submitted - 1);
+			const auto later = AddTerminalCommand(serial, submitted + 1);
+			const auto eligible = AddTerminalCommand(serial, submitted, "configure");
+
+			Check(BulkDeleteCommands(serial, scenario.dateFilter ? SubmittedOn(submitted) : "") == OK,
+				  "bulk deletion must accept the selected command range");
+			const auto cleared = DeviceRecord(serial);
+			GWObjects::CommandDetails unused;
+			Check(!StorageService()->GetCommand(uuid, unused) && !StorageService()->GetCommand(eligible, unused) &&
+					  StorageService()->GetCommand(earlier, unused) == scenario.dateFilter &&
+					  StorageService()->GetCommand(later, unused) == scenario.dateFilter &&
+					  cleared.pendingConfigurationCmd.empty() && cleared.pendingConfiguration.empty() &&
+					  cleared.pendingUUID == 0 && cleared.UUID == committed.UUID && cleared.Configuration == committed.Configuration,
+				  "bulk cancellation must preserve the committed configuration and honor both date boundaries");
+
+			const auto reported = scenario.alreadyCurrent ? committed.UUID : committed.UUID - 1;
+			auto connection = gateway.Connect(serial, Send::Confirm, "", reported);
+			connection->ReportState(reported);
+			Check(connection->FrameCount() == (scenario.alreadyCurrent ? 0u : 1u) &&
+					  !StorageService()->GetCommand(uuid, unused),
+				  "bulk cancellation must avoid recovery history and dispatch once only for a mismatch");
+			if (!scenario.alreadyCurrent) {
+				ExpectCommittedConfiguration(connection->WaitForFrame(), committed);
+			}
+		}
+	}
+
+	void TestBulkDeletePreservesNewerConfigure(Gateway &gateway) {
+		const std::string serial = "020000000145";
+		const std::string unrelated = "020000000146";
+		CreateDevice(serial);
+		CreateDevice(unrelated);
+		const auto due = Utils::Now() + 3600;
+		auto older = CommandRecord(ExpectPending(Post(serial, "configure", ConfigureOptions + When(due)), due));
+		const auto replacement = ExpectPending(Post(serial, "configure", ScheduledOptions + When(due)), due);
+		const auto other = ExpectPending(Post(unrelated, "configure", ScheduledOptions + When(due)), due);
+		const auto pending = DeviceRecord(serial);
+		older.Submitted = std::min(CommandRecord(other).Submitted, CommandRecord(replacement).Submitted) - 1;
+		Check(StorageService()->AddCommand(older.SerialNumber, older, Storage::CommandExecutionType::COMMAND_PENDING, true),
+			  "could not seed an older configure alongside the newer owner");
+
+		Check(BulkDeleteCommands(serial, SubmittedOn(older.Submitted)) == OK,
+			  "bulk deletion of the older command must succeed");
+		const auto actual = DeviceRecord(serial);
+		GWObjects::CommandDetails removed;
+		Check(!StorageService()->GetCommand(older.UUID, removed) && CommandRecord(replacement).RunAt == due &&
+				  CommandRecord(other).RunAt == due && DeviceRecord(unrelated).pendingConfigurationCmd == other &&
+				  actual.pendingConfigurationCmd == replacement && actual.pendingUUID == pending.pendingUUID &&
+				  actual.pendingConfiguration == pending.pendingConfiguration,
+			  "bulk deletion must preserve a newer owner and other devices");
+
+		// A legacy pending payload with no recorded owner must keep its command history.
+		auto legacy = DeviceRecord(unrelated);
+		legacy.pendingConfigurationCmd.clear();
+		Check(StorageService()->UpdateDevice(legacy), "could not seed a legacy configuration without an owner");
+		const auto finished = AddTerminalCommand(unrelated, Utils::Now());
+		Check(BulkDeleteCommands(unrelated) == OK && CommandRecord(other).Status == "pending" &&
+				  !StorageService()->GetCommand(finished, removed) &&
+				  DeviceRecord(unrelated).pendingConfiguration == legacy.pendingConfiguration,
+			  "bulk deletion must skip ambiguous configure history while cleaning unrelated terminal commands");
+	}
+
+	void TestBulkDeleteAfterConfigureClaim(Gateway &gateway) {
+		const std::string serial = "020000000147";
+		CreateDevice(serial);
+		const auto uuid = ExpectPending(Post(serial, "configure", ScheduledOptions), 0);
+		const auto history = AddTerminalCommand(serial, Utils::Now(), "configure");
+		auto connection = gateway.Connect(serial, Send::Hold, "");
+		Worker scheduler(RunScheduler);
+		const auto frame = connection->WaitForFrame();
+		const auto claimed = CommandRecord(uuid);
+		const auto status = BulkDeleteCommands(serial);
+
+		connection->Release();
+		scheduler.Finish();
+		GWObjects::CommandDetails removed;
+		Check(claimed.Status == "executing" && claimed.Executed > 0 && status == OK &&
+				  CommandRecord(uuid).Executed == claimed.Executed &&
+				  DeviceRecord(serial).pendingConfigurationCmd == uuid &&
+				  !StorageService()->GetCommand(history, removed),
+			  "bulk deletion must retain transmission evidence once the scheduler has claimed the configure");
+		connection->ReportState(DeviceRecord(serial).UUID - 1);
+		Check(connection->FrameCount() == 1, "a configure with an unresolved acknowledgement must not be sent twice");
+		connection->Respond(frame);
+		WaitForCommandStatus(uuid, "completed");
+	}
+
+	void TestBulkDeleteRollbackAfterRestart(const std::string &executable, const std::string &config,
+											const std::string &dbPath) {
+		std::string serial = "020000000148";
+		CreateDevice(serial);
+		const auto due = Utils::Now() + 3600;
+		const auto uuid = ExpectPending(Post(serial, "configure", ScheduledOptions + When(due)), due);
+		const auto expected = DeviceRecord(serial);
+		Poco::Data::Session session("SQLite", dbPath);
+		// Put the configure past the first delete batch so the injected failure must undo both writes.
+		session << "WITH RECURSIVE rows(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM rows WHERE n<256) "
+				   "INSERT INTO CommandList (UUID, SerialNumber, Command, Status, Submitted, Executed, Completed) "
+				   "SELECT printf('bulk-history-%03d',n), ?, 'reboot', 'completed', 1, 1, 1 FROM rows",
+			Poco::Data::Keywords::use(serial), Poco::Data::Keywords::now;
+		session << "CREATE TRIGGER fail_bulk_delete BEFORE DELETE ON CommandList "
+				   "WHEN OLD.Command='configure' BEGIN SELECT RAISE(ABORT, 'simulated bulk delete failure'); END;",
+			Poco::Data::Keywords::now;
+		Check(BulkDeleteCommands(serial) == Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR,
+			  "a failed delete batch must fail the bulk request");
+		std::uint64_t remaining = 0;
+		session << "SELECT COUNT(*) FROM CommandList WHERE SerialNumber=?", Poco::Data::Keywords::into(remaining),
+			Poco::Data::Keywords::use(serial), Poco::Data::Keywords::now;
+		const auto rolledBack = DeviceRecord(serial);
+		Check(remaining == 257 && CommandRecord(uuid).Status == "pending" &&
+				  rolledBack.pendingConfigurationCmd == uuid && rolledBack.pendingUUID == expected.pendingUUID &&
+				  rolledBack.pendingConfiguration == expected.pendingConfiguration,
+			  "a failed delete must roll back pending-state cleanup and any earlier delete batch");
+		session << "DROP TRIGGER fail_bulk_delete", Poco::Data::Keywords::now;
+
+		auto child = Poco::Process::launch(executable, {"--check-bulk-delete-rollback", config, serial, uuid});
+		Check(child.wait() == 0 && DeviceRecord(serial).pendingConfigurationCmd.empty() && CommandHistory(serial).empty(),
+			  "a fresh process must see a consistent queue and be able to cancel it");
+	}
+
+	void TestCancelAfterSchedulerSelection(Gateway &gateway, bool bulk = false) {
+		const std::string serial = bulk ? "020000000149" : "020000000136";
 		CreateDevice(serial);
 		const auto uuid = ExpectPending(Post(serial, "configure", ScheduledOptions), 0);
 		auto connection = gateway.Connect(serial);
@@ -709,7 +880,11 @@ namespace {
 						 "Serial=" + serial + " Command=configure Starting processing.");
 		Worker scheduler(RunScheduler);
 		pause.Wait();
-		DeleteConfigure(uuid);
+		if (bulk) {
+			Check(BulkDeleteCommands(serial) == OK, "bulk cancellation before the scheduler claim must succeed");
+		} else {
+			DeleteConfigure(uuid);
+		}
 		pause.Resume();
 		scheduler.Finish();
 		Check(connection->FrameCount() == 0 && CommandHistory(serial).empty(),
@@ -1418,6 +1593,20 @@ int main(int argc, char **argv) {
 			return 0;
 		}
 
+		if (argc == 5 && std::string(argv[1]) == "--check-bulk-delete-rollback") {
+			InitializeGateway(argv[2]);
+			Gateway gateway;
+			const std::string serial = argv[3];
+			const std::string uuid = argv[4];
+			const auto pending = DeviceRecord(serial);
+			Check(pending.pendingConfigurationCmd == uuid && CommandRecord(uuid).Status == "pending",
+				  "rollback must preserve the pending owner and command across restart");
+			auto connection = gateway.Connect(serial, Send::Confirm, "", pending.UUID - 1);
+			Check(connection->FrameCount() == 0, "the preserved schedule must still protect its pending configuration");
+			Check(BulkDeleteCommands(serial) == OK, "bulk deletion must succeed after the injected failure is removed");
+			return 0;
+		}
+
 		Poco::TemporaryFile directory;
 		std::filesystem::create_directories(directory.path());
 		const auto config = directory.path() + "/test.properties";
@@ -1441,6 +1630,11 @@ int main(int argc, char **argv) {
 		const auto dbPath = directory.path() + "/test.db";
 		TestScheduledUpgradeSurvivesReconnectAndRestart(gateway, argv[0], config, dbPath);
 		TestSchedulerOverlap(gateway);
+		TestBulkCancelledConfigureReconciliation(gateway);
+		TestBulkDeletePreservesNewerConfigure(gateway);
+		TestCancelAfterSchedulerSelection(gateway, true);
+		TestBulkDeleteAfterConfigureClaim(gateway);
+		TestBulkDeleteRollbackAfterRestart(argv[0], config, dbPath);
 		TestCancelledConfigureReconciliation(gateway);
 		TestCancelAfterSchedulerSelection(gateway);
 		TestConfigureQueueFailureAndNewerOwner(gateway, dbPath);

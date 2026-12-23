@@ -345,6 +345,7 @@ namespace OpenWifi {
 		bool ReadCommandRecord(Poco::Data::Session &Session, const std::string &UUID,
 							   GWObjects::CommandDetails &Command, bool LockRow = false);
 		bool FinishPendingConfiguration(Poco::Data::Session &Session, GWObjects::Device &Device, bool Applied);
+		void ClearQueuedConfigureOwner(Poco::Data::Session &Session, std::string &SerialNumber, std::string &UUID);
 
 		void InsertCommandRecord(Poco::Data::Session &Session, const GWObjects::CommandDetails &Command);
 		bool UpdateAutomaticConfiguration(Poco::Data::Session &Session, GWObjects::Device &Expected,

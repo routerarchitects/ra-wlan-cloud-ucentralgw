@@ -2005,6 +2005,11 @@ paths:
         - Commands
       summary: Delete some commands
       operationId: deleteCommands
+      description: >-
+        Deletes eligible commands for the device. Start and end dates filter by submission time
+        and include both endpoints. Canceling an unsent configure clears its pending configuration
+        if that command still owns it. Commands with unresolved configure delivery or ambiguous
+        ownership of a legacy pending configuration are skipped.
       parameters:
         - in: query
           name: serialNumber
@@ -2024,12 +2029,8 @@ paths:
             format: int64
 
       responses:
-        204:
-          description: Successfully deleted commands for the device.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/responses/Success'
+        200:
+          description: Bulk cleanup completed. Skipped configure commands are retained.
         403:
           $ref: '#/components/responses/Unauthorized'
         404:
