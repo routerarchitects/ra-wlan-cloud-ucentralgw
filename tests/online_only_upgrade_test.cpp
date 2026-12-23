@@ -30,6 +30,7 @@
 #include "AP_KAFKA_Server.h"
 #include "AP_ServerProvider.h"
 #include "CommandManager.h"
+#include "ConfigurationCache.h"
 #include "Daemon.h"
 #include "RESTAPI/RESTAPI_device_commandHandler.h"
 #include "StorageService.h"
@@ -754,25 +755,61 @@ namespace {
 		const std::string storageFailure = "020000000117";
 		CreateDevice(storageFailure);
 		auto stored = gateway.Connect(storageFailure);
+		auto expected = DeviceRecord(storageFailure);
+		expected.pendingUUID = expected.UUID + 10;
+		Check(StorageService()->UpdateDevice(expected), "could not seed the pending configuration UUID");
+
+		GWObjects::CommandDetails scheduled;
+		scheduled.SerialNumber = storageFailure;
+		scheduled.UUID = "556d551c-1bf0-4b61-a854-7d2ac07f0117";
+		scheduled.Command = "configure";
+		scheduled.Submitted = Utils::Now();
+		scheduled.RunAt = scheduled.Submitted + 3600;
+		scheduled.Details = R"({"config":{"uuid":123,"unit":{"name":"scheduled"}}})";
+		Check(StorageService()->AddCommand(scheduled.SerialNumber, scheduled, Storage::CommandExecutionType::COMMAND_PENDING),
+			  "could not schedule the existing configure");
+
+		const auto checkPreserved = [&] {
+			const auto history = CommandHistory(storageFailure);
+			const auto actual = DeviceRecord(storageFailure);
+			Check(stored->FrameCount() == 0 && history.size() == 1 &&
+					  history.front().UUID == scheduled.UUID && history.front().RunAt == scheduled.RunAt &&
+					  history.front().Details == scheduled.Details && history.front().Status == "pending" &&
+					  history.front().Executed == 0 && history.front().Completed == 0 &&
+					  actual.UUID == expected.UUID && actual.Configuration == expected.Configuration &&
+					  actual.pendingUUID == expected.pendingUUID &&
+					  actual.pendingConfiguration == expected.pendingConfiguration &&
+					  actual.pendingConfigurationCmd == expected.pendingConfigurationCmd,
+				  "failed automatic configure must preserve the queued configure and device state");
+		};
+
 		Poco::Data::Session session("SQLite", dbPath);
 		session << "CREATE TRIGGER fail_automatic_configure BEFORE INSERT ON CommandList WHEN NEW.Command='configure' "
 				   "BEGIN SELECT RAISE(ABORT, 'simulated automatic configure history failure'); END;",
 			Poco::Data::Keywords::now;
-		stored->ReportState(DeviceRecord(storageFailure).UUID - 1);
-		Check(stored->FrameCount() == 0 && CommandHistory(storageFailure).empty() &&
-				  DeviceRecord(storageFailure).pendingUUID == 0,
-			  "failed history storage must leave the configuration eligible for reconciliation");
+		stored->ReportState(expected.UUID - 1);
+		checkPreserved();
 		session << "DROP TRIGGER fail_automatic_configure", Poco::Data::Keywords::now;
 		session << "CREATE TRIGGER fail_configure_state BEFORE UPDATE ON Devices WHEN NEW.pendingUUID <> 0 "
 				   "BEGIN SELECT RAISE(ABORT, 'simulated pending configuration write failure'); END;",
 			Poco::Data::Keywords::now;
-		stored->ReportState(DeviceRecord(storageFailure).UUID - 1);
-		Check(stored->FrameCount() == 0 && CommandHistory(storageFailure).empty() &&
-				  DeviceRecord(storageFailure).pendingUUID == 0,
-			  "failed pending state storage must remove the unsent command and leave the device unchanged");
+		stored->ReportState(expected.UUID - 1);
+		checkPreserved();
 		session << "DROP TRIGGER fail_configure_state", Poco::Data::Keywords::now;
 		const auto afterStorageFailure = Upgrade(storageFailure, OnlineOnly);
 		ExpectUpgradeResult(afterStorageFailure, stored->WaitForFrame(), "completed");
+
+		RunScheduler();
+		Check(stored->FrameCount() == 1, "the scheduler must wait until the configure is due");
+		auto now = Utils::Now();
+		session << "UPDATE CommandList SET RunAt=? WHERE UUID=?", Poco::Data::Keywords::use(now),
+			Poco::Data::Keywords::use(scheduled.UUID), Poco::Data::Keywords::now;
+		RunScheduler();
+		const auto scheduledFrame = stored->WaitForFrame(1);
+		Check(scheduledFrame.payload->getValue<std::string>("method") == "configure" &&
+				  scheduledFrame.payload->getObject("params")->getObject("config")->getObject("unit")->
+					  getValue<std::string>("name") == "scheduled",
+			  "the preserved configure must still run with its original payload");
 
 		const std::string sendFailure = "020000000118";
 		CreateDevice(sendFailure);
@@ -783,6 +820,99 @@ namespace {
 		auto reconnected = gateway.Connect(sendFailure);
 		const auto afterSendFailure = Upgrade(sendFailure, OnlineOnly);
 		ExpectUpgradeResult(afterSendFailure, reconnected->WaitForFrame(), "completed");
+	}
+
+	void TestAutomaticConfigurePreservesExplicitPendingState(Gateway &gateway) {
+		const std::string serial = "020000000129";
+		CreateDevice(serial);
+		auto connection = gateway.Connect(serial);
+		const auto due = Utils::Now() + 3600;
+		const auto uuid = ExpectPending(Post(serial, "configure", ConfigureOptions + When(due)), due);
+		const auto pending = DeviceRecord(serial);
+		Check(!pending.pendingConfiguration.empty() && pending.pendingUUID > 0,
+			  "a scheduled REST configure must own the stored pending configuration");
+
+		SetCurrentConfigurationID(serial, 0);
+		connection->ReportState(pending.UUID);
+		connection->ReportState(pending.UUID - 1);
+		const auto actual = DeviceRecord(serial);
+		Check(connection->FrameCount() == 0 && CommandHistory(serial).size() == 1 &&
+				  actual.UUID == pending.UUID && actual.Configuration == pending.Configuration &&
+				  actual.pendingUUID == pending.pendingUUID && actual.pendingConfiguration == pending.pendingConfiguration &&
+				  CommandRecord(uuid).RunAt == due,
+			  "automatic reconciliation must preserve an explicit scheduled configuration");
+	}
+
+	void TestAutomaticConfigureReadsAfterReservation(Gateway &gateway) {
+		const std::string serial = "020000000130";
+		CreateDevice(serial);
+		const auto initial = DeviceRecord(serial);
+		auto connection = gateway.Connect(serial);
+		PauseAtLog pause(connection->Logger(), "CFG-RECONCILE(");
+		Worker automatic([&] { connection->ReportState(initial.UUID - 1); });
+		pause.Wait();
+
+		const std::string options =
+			R"(,"UUID":1,"configuration":"{\"uuid\":1,\"unit\":{\"name\":\"new-rest-configuration\"}}")";
+		const auto configure = Post(serial, "configure", options);
+		const auto latest = DeviceRecord(serial);
+		pause.Resume();
+		automatic.Finish();
+
+		Check(configure.status == OK && latest.pendingUUID == 0 &&
+				  latest.Configuration.find("new-rest-configuration") != std::string::npos,
+			  "the REST configure must finish persisting new content before automatic admission");
+		const auto frame = connection->WaitForFrame(1);
+		const auto config = frame.payload->getObject("params")->getObject("config");
+		const auto stored = DeviceRecord(serial);
+		Check(connection->FrameCount() == 2 && frame.payload->getValue<std::string>("method") == "configure" &&
+				  config->getValue<std::uint64_t>("uuid") == latest.UUID &&
+				  config->getObject("unit")->getValue<std::string>("name") == "new-rest-configuration" &&
+				  stored.UUID == latest.UUID && stored.Configuration == latest.Configuration,
+			  "automatic configure must keep and send the latest configuration snapshot");
+	}
+
+	void TestAutomaticConfigureFreshMatchOrMissingDevice(Gateway &gateway, const std::string &dbPath) {
+		for (const bool missing : {false, true}) {
+			const std::string serial = missing ? "020000000131" : "020000000132";
+			CreateDevice(serial);
+			auto expected = DeviceRecord(serial);
+			const auto reported = expected.UUID + 10;
+			auto connection = gateway.Connect(serial);
+			PauseAtLog pause(connection->Logger(), "CFG-RECONCILE(");
+			Worker automatic([&] { connection->ReportState(reported); });
+			pause.Wait();
+
+			Poco::Data::Session session("SQLite", dbPath);
+			std::string original = serial;
+			std::string temporary = "020000000133";
+			if (missing) {
+				session << "UPDATE Devices SET SerialNumber=? WHERE SerialNumber=?",
+					Poco::Data::Keywords::use(temporary), Poco::Data::Keywords::use(original), Poco::Data::Keywords::now;
+			} else {
+				std::string busyUUID;
+				auto busyCommand = APCommands::Commands::unknown;
+				auto reservation = CommandManager()->ReserveCommand(
+					serial, "fresh-config-writer", APCommands::Commands::configure, busyUUID, busyCommand);
+				Check(static_cast<bool>(reservation), "the configuration writer must acquire the reservation first");
+				expected.UUID = reported;
+				expected.Configuration = R"({"uuid":)" + std::to_string(reported) + "}";
+				Check(StorageService()->UpdateDevice(expected), "could not persist the configuration reported by the AP");
+			}
+
+			pause.Resume();
+			automatic.Finish();
+			if (missing) {
+				session << "UPDATE Devices SET SerialNumber=? WHERE SerialNumber=?",
+					Poco::Data::Keywords::use(original), Poco::Data::Keywords::use(temporary), Poco::Data::Keywords::now;
+			}
+			const auto actual = DeviceRecord(serial);
+			Check(connection->FrameCount() == 0 && CommandHistory(serial).empty() &&
+					  actual.UUID == expected.UUID && actual.Configuration == expected.Configuration && actual.pendingUUID == 0,
+				  "an absent device or a freshly matching configuration must not trigger automatic dispatch");
+			const auto upgrade = Upgrade(serial, OnlineOnly);
+			ExpectUpgradeResult(upgrade, connection->WaitForFrame(), "completed");
+		}
 	}
 
 	void TestRESTConfigureAdmission(Gateway &gateway) {
@@ -1117,6 +1247,9 @@ int main(int argc, char **argv) {
 		TestAutomaticConfigureDeferral(gateway);
 		TestAutomaticConfigureAdmission(gateway);
 		TestAutomaticConfigureFailureReleasesReservation(gateway, dbPath);
+		TestAutomaticConfigurePreservesExplicitPendingState(gateway);
+		TestAutomaticConfigureReadsAfterReservation(gateway);
+		TestAutomaticConfigureFreshMatchOrMissingDevice(gateway, dbPath);
 		TestRESTConfigureAdmission(gateway);
 		TestScheduledConfigureAdmission(gateway);
 		TestOfflineAndLegacyQueue();

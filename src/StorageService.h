@@ -143,6 +143,11 @@ namespace OpenWifi {
 		bool CompleteDeviceConfigurationChange(Poco::Data::Session &Session,
 											   std::string &SerialNumber);
 		bool CompleteDeviceConfigurationChange(std::string &SerialNumber);
+		bool ClearPendingAutomaticConfiguration(Poco::Data::Session &Session, GWObjects::Device &Expected);
+		// Stages both writes in the caller's transaction.
+		bool SaveAutomaticConfigure(Poco::Data::Session &Session, GWObjects::Device &Expected,
+									std::uint64_t TargetUUID, std::string &Configuration,
+									GWObjects::CommandDetails &Command);
 		bool CreateDevice(LockedDbSession &Session, GWObjects::Device &);
 		bool CreateDevice(GWObjects::Device &);
 		bool CreateDefaultDevice(Poco::Data::Session &Session, std::string &SerialNumber,
@@ -327,6 +332,10 @@ namespace OpenWifi {
 		inline Poco::Data::Session StartSession() { return Pool_->get(); }
 
 	  private:
+		void InsertCommandRecord(Poco::Data::Session &Session, const GWObjects::CommandDetails &Command);
+		bool UpdateAutomaticConfiguration(Poco::Data::Session &Session, GWObjects::Device &Expected,
+										  std::uint64_t TargetUUID, std::string &Configuration,
+										  std::uint64_t PendingUUID);
 		std::unique_ptr<OpenWifi::ScriptDB> ScriptDB_;
 	};
 

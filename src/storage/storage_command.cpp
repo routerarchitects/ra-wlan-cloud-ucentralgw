@@ -173,6 +173,25 @@ namespace OpenWifi {
 		return false;
 	}
 
+	void Storage::InsertCommandRecord(Poco::Data::Session &Session, const GWObjects::CommandDetails &Command) {
+		Poco::Data::Statement Insert(Session);
+		const std::string SQL = "INSERT INTO CommandList ( " + DB_Command_SelectFields +
+								" ) VALUES( " + DB_Command_InsertValues + " )";
+		CommandDetailsRecordTuple Record;
+		ConvertCommandRecord(Command, Record);
+		Insert << ConvertParams(SQL), Poco::Data::Keywords::use(Record);
+		Insert.execute();
+	}
+
+	bool Storage::SaveAutomaticConfigure(Poco::Data::Session &Session, GWObjects::Device &Expected,
+										 std::uint64_t TargetUUID, std::string &Configuration,
+										 GWObjects::CommandDetails &Command) {
+		Command.Submitted = Command.Executed = Utils::Now();
+		Command.Status = to_string(CommandExecutionType::COMMAND_EXECUTED);
+		InsertCommandRecord(Session, Command);
+		return UpdateAutomaticConfiguration(Session, Expected, TargetUUID, Configuration, TargetUUID);
+	}
+
 	bool Storage::AddCommand(std::string &SerialNumber, GWObjects::CommandDetails &Command,
 							 CommandExecutionType Type, bool ConfirmedDispatch) {
 		try {
@@ -210,17 +229,8 @@ namespace OpenWifi {
 
 			Poco::Data::Session Sess = Pool_->get();
 			Sess.begin();
-			Poco::Data::Statement Insert(Sess);
-
-			std::string St{"INSERT INTO CommandList ( " + DB_Command_SelectFields + " ) VALUES( " +
-						   DB_Command_InsertValues + " )"};
-
-			CommandDetailsRecordTuple R;
-			ConvertCommandRecord(Command, R);
-
-			Insert << ConvertParams(St), Poco::Data::Keywords::use(R);
 			try {
-				Insert.execute();
+				InsertCommandRecord(Sess, Command);
 				Sess.commit();
 				return true;
 			} catch (const Poco::Exception &E) {

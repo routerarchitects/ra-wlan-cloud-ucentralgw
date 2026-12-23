@@ -916,6 +916,49 @@ namespace OpenWifi {
 		return false;
 	}
 
+	bool Storage::UpdateAutomaticConfiguration(Poco::Data::Session &Session, GWObjects::Device &Expected,
+											   std::uint64_t TargetUUID, std::string &Configuration,
+											   std::uint64_t PendingUUID) {
+		auto Now = Utils::Now();
+		Poco::Data::Statement Update(Session);
+		const std::string Match =
+			" WHERE SerialNumber=? AND COALESCE(UUID,0)=? AND Configuration=? AND COALESCE(pendingUUID,0)=? "
+			"AND COALESCE(pendingConfiguration,'')='' AND COALESCE(pendingConfigurationCmd,'')=''";
+		const auto SQL = fmt::format(
+			"UPDATE Devices SET UUID=?, Configuration=?, pendingUUID=?, modified={}(COALESCE(modified,0),?)",
+			SqlMaxFunction(dbType_)) + Match;
+		Update << ConvertParams(SQL), Poco::Data::Keywords::use(TargetUUID), Poco::Data::Keywords::use(Configuration),
+			Poco::Data::Keywords::use(PendingUUID), Poco::Data::Keywords::use(Now),
+			Poco::Data::Keywords::use(Expected.SerialNumber), Poco::Data::Keywords::use(Expected.UUID),
+			Poco::Data::Keywords::use(Expected.Configuration), Poco::Data::Keywords::use(Expected.pendingUUID);
+		if (Update.execute() == 1) {
+			return true;
+		}
+		if (dbType_ != mysql || TargetUUID != Expected.UUID || Configuration != Expected.Configuration ||
+			PendingUUID != Expected.pendingUUID) {
+			return false;
+		}
+
+		// MySQL can report no changed rows when the row already holds the requested values.
+		Poco::Data::Statement Select(Session);
+		std::string MatchedSerial;
+		Select << ConvertParams("SELECT SerialNumber FROM Devices" + Match + " FOR UPDATE"),
+			Poco::Data::Keywords::into(MatchedSerial),
+			Poco::Data::Keywords::use(Expected.SerialNumber), Poco::Data::Keywords::use(Expected.UUID),
+			Poco::Data::Keywords::use(Expected.Configuration), Poco::Data::Keywords::use(Expected.pendingUUID);
+		Select.execute();
+		return Select.rowsExtracted() == 1;
+	}
+
+	bool Storage::ClearPendingAutomaticConfiguration(Poco::Data::Session &Session, GWObjects::Device &Expected) {
+		try {
+			return UpdateAutomaticConfiguration(Session, Expected, Expected.UUID, Expected.Configuration, 0);
+		} catch (const Poco::Exception &E) {
+			Logger().log(E);
+			return false;
+		}
+	}
+
 	bool Storage::UpdateDevice(GWObjects::Device &NewDeviceDetails) {
 		try {
 			Poco::Data::Session Sess = Pool_->get();
