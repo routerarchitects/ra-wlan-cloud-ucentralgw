@@ -366,6 +366,9 @@ namespace {
 		}
 
 		const auto payload = response.Body();
+		if (response.getStatus() == Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR && payload.empty()) {
+			return {response.getStatus(), {}};
+		}
 		Check(!payload.empty(), command + " for " + serial + " returned an empty HTTP " +
 									std::to_string(response.getStatus()) + " response");
 		return {response.getStatus(), Parse(payload)};
@@ -409,6 +412,23 @@ namespace {
 	}
 
 	std::string When(std::uint64_t when) { return R"(,"when":)" + std::to_string(when); }
+
+	void ExpectLegacyUpgradesBlocked(const std::string &serial, const std::string &uuid) {
+		const auto before = CommandRecord(uuid);
+		const auto historySize = CommandHistory(serial).size();
+		const auto future = When(Utils::Now() + 3600);
+		const std::string explicitFalse = R"(,"onlineOnly":false)";
+		for (const auto &options : {std::string{}, explicitFalse, future, explicitFalse + future}) {
+			const auto result = Post(serial, "upgrade", R"(,"uri":"https://example.test/new.bin")" + options);
+			const auto busy = ExpectGatewayError(result, 1145);
+			Check(busy.find(uuid) != std::string::npos, "busy error must identify the attempted upgrade");
+		}
+		const auto after = CommandRecord(uuid);
+		Check(CommandHistory(serial).size() == historySize && after.Details == before.Details &&
+				  after.Status == before.Status && after.Submitted == before.Submitted && after.RunAt == before.RunAt &&
+				  after.Executed == before.Executed && after.Completed == before.Completed && after.lastTry == before.lastTry,
+			  "rejected immediate and scheduled upgrades must preserve the original attempt and its retry schedule");
+	}
 
 	std::string ExpectPending(const HttpResponse &response, std::uint64_t when) {
 		Check(response.status == OK && response.body->getValue<std::string>("status") == "pending",
@@ -477,6 +497,10 @@ namespace {
 				  history.front().RunAt == scheduled && history.front().Status == "pending" &&
 				  connection->FrameCount() == 0,
 			  "online-only request must preserve the scheduled upgrade without sending a frame");
+		const auto replacement = ExpectPending(Upgrade(serial, R"(,"onlineOnly":false)" + When(scheduled)), scheduled);
+		const auto remaining = CommandHistory(serial);
+		Check(replacement != uuid && remaining.size() == 1 && remaining.front().UUID == replacement &&
+				  connection->FrameCount() == 0, "a legacy schedule may replace an unsent upgrade");
 	}
 
 	void TestSentLegacyUpgradeBlocksUntilExpiry(Gateway &gateway) {
@@ -496,6 +520,7 @@ namespace {
 
 		RunScheduler();
 		const auto busy = ExpectGatewayError(Upgrade(serial, OnlineOnly), 1145);
+		ExpectLegacyUpgradesBlocked(serial, legacy.UUID);
 		const auto beforeExpiry = CommandRecord(legacy.UUID);
 		Check(busy.find(legacy.UUID) != std::string::npos && beforeExpiry.Status == "pending" &&
 				  beforeExpiry.Executed == legacy.Executed && connection->FrameCount() == 0,
@@ -513,12 +538,52 @@ namespace {
 		ExpectUpgradeResult(upgrade, connection->WaitForFrame(), "completed");
 		Check(connection->FrameCount() == 1 && CommandHistory(serial).size() == 2,
 			  "online-only upgrade must be admitted after expiry and keep both history entries");
+		const auto future = Utils::Now() + 3600;
+		ExpectPending(Upgrade(serial, When(future)), future);
+	}
+
+	void TestUnsentUpgradeCannotHideAttempt(Gateway &gateway) {
+		const std::string serial = "020000000156";
+		CreateDevice(serial);
+		auto connection = gateway.Connect(serial);
+		const auto future = Utils::Now() + 3600;
+		const auto queued = ExpectPending(Upgrade(serial, When(future)), future);
+		auto attempted = CommandRecord(queued);
+		attempted.UUID = MicroServiceCreateUUID();
+		attempted.Submitted += 1;
+		attempted.Executed = attempted.Submitted;
+		attempted.RunAt = 0;
+		Check(StorageService()->AddCommand(attempted.SerialNumber, attempted,
+										   Storage::CommandExecutionType::COMMAND_PENDING, true),
+			  "could not seed an attempted upgrade after an older unsent one");
+		ExpectLegacyUpgradesBlocked(serial, attempted.UUID);
+		const auto busy = ExpectGatewayError(Upgrade(serial, OnlineOnly), 1145);
+		Check(busy.find(queued) != std::string::npos && CommandRecord(queued).RunAt == future &&
+				  connection->FrameCount() == 0, "each mode must select its earliest blocking UUID");
+	}
+
+	void TestUpgradeLookupFailure(Gateway &gateway, const std::string &dbPath) {
+		const std::string serial = "020000000157";
+		CreateDevice(serial);
+		auto connection = gateway.Connect(serial);
+		Poco::Data::Session session("SQLite", dbPath);
+		session << "ALTER TABLE CommandList RENAME TO UnavailableCommandList", Poco::Data::Keywords::now;
+		for (const auto &options : {std::string{}, When(Utils::Now() + 3600), OnlineOnly}) {
+			Check(Upgrade(serial, options).status == Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR,
+				  "an upgrade lookup failure must return HTTP 500");
+		}
+		session << "ALTER TABLE UnavailableCommandList RENAME TO CommandList", Poco::Data::Keywords::now;
+		Check(connection->FrameCount() == 0 && CommandHistory(serial).empty(),
+			  "failed upgrade lookups must prevent sending or scheduling");
+		const auto next = Upgrade(serial);
+		Check(next.status == OK && connection->FrameCount() == 1, "a lookup failure must release the reservation");
 	}
 
 	std::shared_ptr<TestConnection> ExpectUnresolvedScheduledUpgrade(
 			Gateway &gateway, const std::string &serial, const std::string &uuid, std::uint64_t reportedConfiguration) {
 		auto connection = gateway.Connect(serial, Send::Confirm, Ack, reportedConfiguration);
 		Check(!CommandManager()->IsCommandRunning(uuid), "the old session must have no outstanding RPC");
+		ExpectLegacyUpgradesBlocked(serial, uuid);
 		const auto busy = ExpectGatewayError(Upgrade(serial, OnlineOnly), 1145);
 		const auto history = CommandHistory(serial);
 		Check(busy.find(uuid) != std::string::npos && connection->FrameCount() == 0 &&
@@ -703,12 +768,6 @@ namespace {
 		first->Disconnect();
 		const auto configuration = DeviceRecord(serial).UUID;
 		auto reconnected = ExpectUnresolvedScheduledUpgrade(gateway, serial, uuid, configuration);
-		const auto future = Utils::Now() + 3600;
-		const auto superseded = ExpectPending(Upgrade(serial, When(future)), future);
-		const auto replacement = ExpectPending(Upgrade(serial, When(future)), future);
-		Check(!StorageService()->GetCommand(superseded, removed) && DeleteCommand(replacement).status == OK &&
-				  CommandRecord(uuid).Executed == record.Executed,
-			  "legacy replacement must still replace unsent upgrades and retain the unresolved one");
 		auto child = Poco::Process::launch(executable,
 			{"--check-scheduled-upgrade-after-restart", config, serial, uuid, std::to_string(configuration)});
 		Check(child.wait() == 0, "a fresh gateway must reject the second dispatch after attempted deletion");
@@ -718,6 +777,8 @@ namespace {
 		auto other = gateway.Connect(otherSerial);
 		const auto otherUpgrade = Upgrade(otherSerial, OnlineOnly);
 		ExpectUpgradeResult(otherUpgrade, other->WaitForFrame(), "completed");
+		const auto future = Utils::Now() + 3600;
+		ExpectPending(Upgrade(otherSerial, When(future)), future);
 
 		Poco::Data::Session session("SQLite", dbPath);
 		auto older = Utils::Now() - CommandManager()->CommandTimeout() - 1;
@@ -752,6 +813,27 @@ namespace {
 		}
 	}
 
+	void TestUpgradeReplacementBeforeReservation(Gateway &gateway) {
+		const std::string serial = "020000000158";
+		CreateDevice(serial);
+		const auto original = ExpectPending(Upgrade(serial), 0);
+		auto connection = gateway.Connect(serial);
+		PauseAtLog pause(Poco::Logger::get("CMD-MGR-SCHEDULER"),
+						 "Serial=" + serial + " Command=upgrade Starting processing.");
+		Worker scheduler(RunScheduler);
+		pause.Wait();
+		const auto replacement = Post(serial, "upgrade", R"(,"uri":"https://example.test/new.bin")");
+		pause.Resume();
+		scheduler.Finish();
+		const auto history = CommandHistory(serial);
+		Check(replacement.status == OK && history.size() == 1 && history.front().UUID != original &&
+				  history.front().UUID == replacement.body->getValue<std::string>("UUID") &&
+				  connection->FrameCount() == 1 &&
+				  connection->WaitForFrame().payload->getObject("params")->getValue<std::string>("uri") ==
+					  "https://example.test/new.bin",
+			  "a scheduler batch must skip an unsent upgrade replaced before reservation");
+	}
+
 	void TestUpgradeDeletionDuringDispatch(Gateway &gateway) {
 		const std::string serial = "020000000152";
 		CreateDevice(serial);
@@ -761,6 +843,7 @@ namespace {
 		Worker scheduler(RunScheduler);
 		const auto frame = connection->WaitForFrame();
 		const auto claimed = CommandRecord(uuid);
+		ExpectLegacyUpgradesBlocked(serial, uuid);
 		ExpectUpgradeDeletionBusy(uuid);
 		const auto bulk = BulkDeleteCommands(serial);
 		const auto tracked = CommandManager()->IsCommandRunning(uuid);
@@ -778,7 +861,8 @@ namespace {
 			  "single delete must allow the upgrade once its acknowledgement is recorded");
 	}
 
-	void TestUpgradeRetryPreservesProtection(Gateway &gateway, const std::string &dbPath) {
+	void TestUpgradeRetryPreservesProtection(Gateway &gateway, const std::string &dbPath,
+											 const std::string &executable, const std::string &config) {
 		const std::string serial = "020000000153";
 		CreateDevice(serial);
 		auto uuid = ExpectPending(Upgrade(serial), 0);
@@ -791,6 +875,9 @@ namespace {
 		ExpectUpgradeDeletionBusy(uuid);
 		Check(BulkDeleteCommands(serial) == OK && CommandRecord(uuid).Status == "retrying",
 			  "history deletion must preserve an upgrade queued to retry an uncertain send");
+		ExpectLegacyUpgradesBlocked(serial, uuid);
+		auto child = Poco::Process::launch(executable, {"--check-retry-after-restart", config, serial, uuid});
+		Check(child.wait() == 0, "a restarted gateway must block submissions until the earlier attempt resolves");
 		const auto busy = ExpectGatewayError(Upgrade(serial, OnlineOnly), 1145);
 		RunScheduler();
 		Check(busy.find(uuid) != std::string::npos && reconnected->FrameCount() == 0,
@@ -802,8 +889,14 @@ namespace {
 			Poco::Data::Keywords::use(uuid), Poco::Data::Keywords::now;
 		RunScheduler();
 		WaitForCommandStatus(uuid, "completed");
-		Check(reconnected->FrameCount() == 1 && CommandRecord(uuid).Completed > 0,
-			  "the normal legacy retry must still complete the command with its original UUID");
+		Check(reconnected->FrameCount() == 1 && CommandRecord(uuid).Completed > 0 &&
+				  reconnected->WaitForFrame().payload->getObject("params")->getValue<std::string>("uri") ==
+					  "https://example.test/firmware.bin",
+			  "only the original upgrade may retry when due");
+		const auto next = Post(serial, "upgrade", R"(,"uri":"https://example.test/new.bin")");
+		Check(next.status == OK && reconnected->FrameCount() == 2 &&
+				  reconnected->WaitForFrame(1).payload->getObject("params")->getValue<std::string>("uri") ==
+					  "https://example.test/new.bin", "the new firmware may be sent once the retry completes");
 	}
 
 	void TestDirectUpgradeSendFailurePreservesProtection(Gateway &gateway) {
@@ -818,6 +911,7 @@ namespace {
 		ExpectUpgradeDeletionBusy(uuid);
 		Check(BulkDeleteCommands(serial) == OK && CommandRecord(uuid).Status == "retrying",
 			  "both deletion routes must keep an unconfirmed direct send");
+		ExpectLegacyUpgradesBlocked(serial, uuid);
 		const auto busy = ExpectGatewayError(Upgrade(serial, OnlineOnly), 1145);
 		Check(busy.find(uuid) != std::string::npos && reconnected->FrameCount() == 0,
 			  "an unconfirmed direct send must still block a second online-only upgrade");
@@ -1716,6 +1810,17 @@ namespace {
 
 int main(int argc, char **argv) {
 	try {
+		if (argc == 5 && std::string(argv[1]) == "--check-retry-after-restart") {
+			InitializeGateway(argv[2]);
+			Gateway gateway;
+			auto connection = gateway.Connect(argv[3]);
+			ExpectLegacyUpgradesBlocked(argv[3], argv[4]);
+			const auto busy = ExpectGatewayError(Upgrade(argv[3], OnlineOnly), 1145);
+			Check(busy.find(argv[4]) != std::string::npos && connection->FrameCount() == 0,
+				  "the retry must block new upgrades in a fresh process");
+			return 0;
+		}
+
 		if (argc == 6 && std::string(argv[1]) == "--check-scheduled-upgrade-after-restart") {
 			InitializeGateway(argv[2]);
 			Gateway gateway;
@@ -1771,8 +1876,11 @@ int main(int argc, char **argv) {
 		const auto dbPath = directory.path() + "/test.db";
 		TestScheduledUpgradeSurvivesReconnectAndRestart(gateway, argv[0], config, dbPath);
 		TestUpgradeCancellationBeforeClaim(gateway);
+		TestUpgradeReplacementBeforeReservation(gateway);
 		TestUpgradeDeletionDuringDispatch(gateway);
-		TestUpgradeRetryPreservesProtection(gateway, dbPath);
+		TestUpgradeRetryPreservesProtection(gateway, dbPath, argv[0], config);
+		TestUnsentUpgradeCannotHideAttempt(gateway);
+		TestUpgradeLookupFailure(gateway, dbPath);
 		TestDirectUpgradeSendFailurePreservesProtection(gateway);
 		TestDeviceDeletionPreservesUpgrade(gateway);
 		TestSchedulerOverlap(gateway);

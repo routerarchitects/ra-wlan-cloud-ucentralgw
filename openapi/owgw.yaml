@@ -621,7 +621,8 @@ components:
           default: false
           description: >-
             Set to true to require immediate dispatch over a direct WebSocket connection without queuing.
-            Omit when or set it to zero. Omission or false keeps existing scheduling and offline queuing behavior.
+            Omit when or set it to zero. Omission or false allows scheduling and offline queuing
+            unless an earlier upgrade attempt for this device is unresolved.
       anyOf:
         - properties:
             onlineOnly:
@@ -2882,7 +2883,9 @@ paths:
       operationId: UpgradeDeviceFirmware
       description: >-
         An online-only upgrade requires a direct WebSocket connection and is never queued.
-        An upgrade already pending for the same device takes priority.
+        Once the gateway attempts an upgrade, it rejects new immediate and scheduled upgrades
+        for the same device until that attempt is resolved. A queued upgrade with no dispatch
+        attempt can be replaced when onlineOnly is omitted or false. It blocks online-only requests.
         The device's firmware signature policy applies to both modes.
         If writing command history fails after an online-only dispatch, the gateway still returns
         the upgrade outcome and command UUID. A later command history lookup by UUID may return HTTP 404.
@@ -2925,10 +2928,12 @@ paths:
             ErrorDescription starts with '1029:' (OnlyWSSupported) in Kafka mode or with '1033:'
             (DeviceNotConnected) if the device is offline or disconnects before the send is confirmed.
             A busy device or an unresolved upgrade returns '1145:' (DeviceIsAlreadyBusy).
-            ErrorDescription includes the conflicting command UUID when available. Legacy upgrades with
-            status pending, executed, or retrying and no completion timestamp block online-only
-            dispatch across reconnects and gateway restarts. An unsent pending upgrade can be
-            canceled. After a dispatch attempt, the block remains until the command completes or
+            ErrorDescription includes the conflicting command UUID when available. An upgrade
+            with no completion timestamp blocks both modes if its status is retrying, executed,
+            or pending with a positive executed timestamp. This applies across reconnects and
+            gateway restarts. A pending upgrade with executed equal to zero can be canceled or
+            replaced by a legacy request. It still blocks online-only requests.
+            After an attempt, the block remains until the command completes or
             the scheduler marks it timedout based on its submission time and command.timeout.
             A device rejection or an invalid reply returns
             a command result with status failed, a positive errorCode, and error details in errorText.

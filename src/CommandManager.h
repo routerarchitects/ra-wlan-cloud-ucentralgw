@@ -70,7 +70,9 @@ namespace OpenWifi {
 
 		[[nodiscard]] CommandReservation ReserveCommand(const std::string &SerialNumber,
 			const std::string &UUID, APCommands::Commands Command, std::string &BusyUUID,
-			APCommands::Commands &BusyCommand, bool CheckUnresolvedUpgrade = false);
+			APCommands::Commands &BusyCommand);
+		[[nodiscard]] CommandReservation ReserveNewUpgrade(const std::string &SerialNumber,
+			const std::string &UUID, bool OnlineOnly, std::string &BusyUUID, APCommands::Commands &BusyCommand);
 
 		struct CommandInfo {
 			std::uint64_t Id = 0;

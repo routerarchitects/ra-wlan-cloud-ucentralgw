@@ -254,7 +254,7 @@ namespace OpenWifi {
 
 		bool AddCommand(std::string &SerialNumber, GWObjects::CommandDetails &Command,
 						CommandExecutionType Type, bool ConfirmedDispatch = false);
-		bool GetUnresolvedUpgradeUUID(const std::string &SerialNumber, std::string &UUID);
+		bool GetUnresolvedUpgradeUUID(const std::string &SerialNumber, bool OnlineOnly, std::string &UUID);
 		bool GetCommands(std::string &SerialNumber, uint64_t FromDate, uint64_t ToDate,
 						 uint64_t Offset, uint64_t HowMany,
 						 std::vector<GWObjects::CommandDetails> &Commands);
@@ -351,9 +351,11 @@ namespace OpenWifi {
 		// Pending upgrades block online-only admission even before their scheduled send.
 		inline static const std::string UnresolvedUpgrade =
 			"Command='upgrade' AND Status IN ('pending', 'executed', 'retrying') AND Completed=0";
-		// A retry can follow an uncertain send. Only a never-claimed pending upgrade can be canceled.
+		// Only a never-claimed pending upgrade can be canceled or replaced by a legacy request.
+		inline static const std::string UnresolvedUpgradeAttempt =
+			UnresolvedUpgrade + " AND (Status<>'pending' OR Executed>0)";
 		inline static const std::string CommandDeletionFilter =
-			" AND NOT COALESCE((" + UnresolvedUpgrade + " AND (Status<>'pending' OR Executed>0)), FALSE)";
+			" AND NOT COALESCE((" + UnresolvedUpgradeAttempt + "), FALSE)";
 		bool ReadCommandRecord(Poco::Data::Session &Session, const std::string &UUID,
 							   GWObjects::CommandDetails &Command, bool LockRow = false);
 		bool FinishPendingConfiguration(Poco::Data::Session &Session, GWObjects::Device &Device, bool Applied);

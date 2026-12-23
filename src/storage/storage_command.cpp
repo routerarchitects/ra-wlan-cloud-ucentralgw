@@ -520,12 +520,13 @@ namespace OpenWifi {
 		return false;
 	}
 
-	bool Storage::GetUnresolvedUpgradeUUID(const std::string &SerialNumber, std::string &UUID) {
+	bool Storage::GetUnresolvedUpgradeUUID(const std::string &SerialNumber, bool OnlineOnly, std::string &UUID) {
 		try {
 			Poco::Data::Session Sess = Pool_->get();
 			Poco::Data::Statement Select(Sess);
-			const auto Query = "SELECT UUID FROM CommandList WHERE SerialNumber=? AND "
-							   + UnresolvedUpgrade + " ORDER BY Submitted ASC, UUID ASC";
+			const auto &Filter = OnlineOnly ? UnresolvedUpgrade : UnresolvedUpgradeAttempt;
+			const auto Query = "SELECT UUID FROM CommandList WHERE SerialNumber=? AND " +
+							   Filter + " ORDER BY Submitted ASC, UUID ASC";
 			auto Serial = SerialNumber;
 			UUID.clear();
 			Select << ConvertParams(Query) + ComputeRange(0, 1), Poco::Data::Keywords::into(UUID),

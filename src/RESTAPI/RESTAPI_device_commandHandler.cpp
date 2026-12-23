@@ -1005,9 +1005,8 @@ namespace OpenWifi {
 
 			std::string BusyUUID;
 			auto BusyCommand = APCommands::Commands::unknown;
-			auto Reservation = CommandManager()->ReserveCommand(SerialNumber_, CMD_UUID,
-																APCommands::Commands::upgrade,
-																BusyUUID, BusyCommand, OnlineOnly);
+			auto Reservation = CommandManager()->ReserveNewUpgrade(
+				SerialNumber_, CMD_UUID, OnlineOnly, BusyUUID, BusyCommand);
 			if (!Reservation) {
 				if (BusyCommand == APCommands::Commands::unknown) {
 					return ReturnStatus(Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR);
