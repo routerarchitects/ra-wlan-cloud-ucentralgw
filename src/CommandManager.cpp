@@ -14,6 +14,7 @@
 #include <algorithm>
 
 #include "Poco/JSON/Parser.h"
+#include "Poco/URI.h"
 
 #include "AP_ServerProvider.h"
 #include "AP_WS_Server.h"
@@ -345,6 +346,58 @@ namespace OpenWifi {
 		OnlineOnlyReplies_.erase(ID);
 	}
 
+	bool CommandManager::ValidUpgradeURI(const Poco::Dynamic::Var &Value) {
+		if (!Value.isString()) {
+			return false;
+		}
+		const auto &Text = Value.extract<std::string>();
+		if (std::any_of(Text.begin(), Text.end(), [](unsigned char C) { return C <= 0x20 || C == 0x7f; })) {
+			return false;
+		}
+		try {
+			const Poco::URI URI(Text);
+			if (URI.getScheme() == "http" || URI.getScheme() == "https") {
+				return !URI.getHost().empty();
+			}
+			return !URI.getScheme().empty() && (!URI.getHost().empty() || !URI.getPath().empty());
+		} catch (const Poco::Exception &) {
+			return false;
+		}
+	}
+
+	static Poco::JSON::Object::Ptr ParseUpgradeParameters(const GWObjects::CommandDetails &Command) {
+		try {
+			Poco::JSON::Parser Parser;
+			auto Params = Parser.parse(Command.Details).extract<Poco::JSON::Object::Ptr>();
+			if (!Params || !CommandManager::ValidUpgradeURI(Params->get(uCentralProtocol::URI))) {
+				return {};
+			}
+			const auto Serial = Params->get(uCentralProtocol::SERIAL);
+			if (!Serial.isString() || Serial.extract<std::string>() != Command.SerialNumber) {
+				return {};
+			}
+			return Params;
+		} catch (const Poco::Exception &) {
+			// Parser diagnostics can contain the firmware URL and its query parameters.
+			return {};
+		}
+	}
+
+	static void HandleSchedulerException(GWObjects::CommandDetails &Command, Poco::Logger &Logger,
+										 const Poco::Exception *Error = nullptr) {
+		if (Command.Command == uCentralProtocol::UPGRADE) {
+			// A claimed attempt may have reached the AP. Keep its persisted state.
+			poco_warning(Logger, fmt::format("{}: Upgrade processing failed.", Command.UUID));
+			return;
+		}
+		poco_debug(Logger, fmt::format("{}: Serial={} Command={} Failed.", Command.UUID,
+									   Command.SerialNumber, Command.Command));
+		if (Error) {
+			Logger.log(*Error);
+		}
+		StorageService()->SetCommandExecuted(Command.UUID);
+	}
+
 	void CommandManager::onCommandRunnerTimer([[maybe_unused]] Poco::Timer &timer) {
 		Utils::SetThreadName("cmd:schdlr");
 		Poco::Logger &MyLogger = Poco::Logger::get("CMD-MGR-SCHEDULER");
@@ -430,17 +483,21 @@ namespace OpenWifi {
 								Cmd = std::move(Current);
 							}
 
-							Poco::JSON::Parser P;
 							bool Sent;
 							poco_information(
 								MyLogger,
 								fmt::format("{}: Serial={} Command={} Preparing execution.",
 											Cmd.UUID, Cmd.SerialNumber, Cmd.Command));
-							if (Command == APCommands::Commands::upgrade &&
-								!StorageService()->StartUpgradeDispatch(Cmd.UUID)) {
-								continue;
+							Poco::JSON::Object::Ptr Params;
+							if (Command == APCommands::Commands::upgrade) {
+								Params = ParseUpgradeParameters(Cmd);
+								if (!StorageService()->PrepareUpgradeDispatch(Cmd, !Params.isNull())) {
+									continue;
+								}
+							} else {
+								Poco::JSON::Parser Parser;
+								Params = Parser.parse(Cmd.Details).extract<Poco::JSON::Object::Ptr>();
 							}
-							auto Params = P.parse(Cmd.Details).extract<Poco::JSON::Object::Ptr>();
 							if (Command == APCommands::Commands::configure) {
 								if (StorageService()->StartConfigureDispatch(Cmd.UUID)) {
 									PostCommandDisk(Next_RPC_ID(), Command, Cmd.SerialNumber, Cmd.Command,
@@ -470,19 +527,9 @@ namespace OpenWifi {
 								}
 							}
 						} catch (const Poco::Exception &E) {
-							poco_debug(
-								MyLogger,
-								fmt::format(
-									"{}: Serial={} Command={} Failed. Command marked as completed.",
-									Cmd.UUID, Cmd.SerialNumber, Cmd.Command));
-							MyLogger.log(E);
-							StorageService()->SetCommandExecuted(Cmd.UUID);
+							HandleSchedulerException(Cmd, MyLogger, &E);
 						} catch (...) {
-							poco_debug(MyLogger,
-									   fmt::format("{}: Serial={} Command={} Hard failure. "
-												   "Command marked as completed.",
-												   Cmd.UUID, Cmd.SerialNumber, Cmd.Command));
-							StorageService()->SetCommandExecuted(Cmd.UUID);
+							HandleSchedulerException(Cmd, MyLogger);
 						}
 					}
 					offset += Commands.size();

@@ -979,6 +979,10 @@ namespace OpenWifi {
 		const auto &Obj = ParsedBody_;
 
 		if (Obj->has(RESTAPI::Protocol::URI) && Obj->has(RESTAPI::Protocol::SERIALNUMBER)) {
+			if (!CommandManager::ValidUpgradeURI(Obj->get(RESTAPI::Protocol::URI)) ||
+				!Obj->get(RESTAPI::Protocol::SERIALNUMBER).isString()) {
+				return BadRequest(RESTAPI::Errors::MissingOrInvalidParameters);
+			}
 			bool OnlineOnly = false;
 			if (Obj->has("onlineOnly")) {
 				const auto Flag = Obj->get("onlineOnly");

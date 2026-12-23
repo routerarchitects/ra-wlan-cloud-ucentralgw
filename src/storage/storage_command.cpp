@@ -767,18 +767,30 @@ namespace OpenWifi {
 		return false;
 	}
 
-	bool Storage::StartUpgradeDispatch(std::string &CommandUUID) {
+	bool Storage::PrepareUpgradeDispatch(GWObjects::CommandDetails &Command, bool ValidParameters) {
 		try {
 			auto Session = Pool_->get();
 			auto Now = Utils::Now();
 			auto RetryBefore = Now - CommandManager()->CommandRetry();
-			// Commit the claim before sending so SQL deletion and dispatch cannot both win.
-			Poco::Data::Statement Claim(Session);
-			Claim << ConvertParams("UPDATE CommandList SET Executed=? WHERE UUID=? AND " +
-								   PendingUpgradeDispatch + " AND Executed=0 AND RunAt<=? AND (LastTry=0 OR LastTry<?)"),
-				Poco::Data::Keywords::use(Now), Poco::Data::Keywords::use(CommandUUID),
+			// Both outcomes apply only to the exact queued parameters we just validated.
+			const std::string Changes = ValidParameters
+				? "Executed=?"
+				: "Completed=?, Status='failed', ErrorCode=?, ErrorText='Invalid stored upgrade parameters: "
+				  "expected a JSON object with a matching serial and a valid firmware URI.'";
+			auto ErrorCode = RESTAPI::Errors::MissingOrInvalidParameters.err_num;
+			Poco::Data::Statement Update(Session);
+			Update << ConvertParams("UPDATE CommandList SET " + Changes + " WHERE UUID=? AND SerialNumber=? AND " +
+									PendingUpgradeDispatch + " AND Executed=0 AND Status=? AND COALESCE(Details,'')=? "
+									"AND RunAt=? AND LastTry=? AND RunAt<=? AND (LastTry=0 OR LastTry<?)"),
+				Poco::Data::Keywords::use(Now);
+			if (!ValidParameters) {
+				Update, Poco::Data::Keywords::use(ErrorCode);
+			}
+			Update, Poco::Data::Keywords::use(Command.UUID), Poco::Data::Keywords::use(Command.SerialNumber),
+				Poco::Data::Keywords::use(Command.Status), Poco::Data::Keywords::use(Command.Details),
+				Poco::Data::Keywords::use(Command.RunAt), Poco::Data::Keywords::use(Command.lastTry),
 				Poco::Data::Keywords::use(Now), Poco::Data::Keywords::use(RetryBefore);
-			return Claim.execute() == 1;
+			return Update.execute() == 1 && ValidParameters;
 		} catch (const Poco::Exception &E) {
 			Logger().log(E);
 			return false;
@@ -844,7 +856,7 @@ namespace OpenWifi {
 					Poco::Data::Keywords::use(Now), Poco::Data::Keywords::use(Now), Poco::Data::Keywords::now;
 			}
 			std::string St{"UPDATE CommandList SET Executed=?, Status=? WHERE submitted<? and executed=0 "
-						   "AND Command<>'configure'"};
+						   "AND Command<>'configure' AND (Command<>'upgrade' OR Completed=0)"};
 			Update << ConvertParams(St), Poco::Data::Keywords::use(Now),
 				Poco::Data::Keywords::use(Status), Poco::Data::Keywords::use(Window);
 			Update.execute();
@@ -904,7 +916,8 @@ namespace OpenWifi {
 
 			auto Now = Utils::Now();
 			auto Status = to_string(Storage::CommandExecutionType::COMMAND_TIMEDOUT);
-			std::string St{"UPDATE CommandList SET Executed=CASE WHEN Command='configure' THEN Executed ELSE ? END, Status=? WHERE UUID=?"};
+			std::string St{"UPDATE CommandList SET Executed=CASE WHEN Command='configure' THEN Executed ELSE ? END, "
+						   "Status=? WHERE UUID=? AND (Command<>'upgrade' OR Completed=0)"};
 
 			Update << ConvertParams(St), Poco::Data::Keywords::use(Now),
 				Poco::Data::Keywords::use(Status), Poco::Data::Keywords::use(CommandUUID);
@@ -1028,7 +1041,8 @@ namespace OpenWifi {
 			auto Now = Utils::Now();
 			std::string St{"SELECT " + DB_Command_SelectFields +
 						   " FROM CommandList "
-						   " WHERE ((RunAt<=?) And (Executed=0) And (Command<>'configure' OR Status='pending') And (LastTry=0 or (" +
+						   " WHERE ((RunAt<=?) And (Executed=0) And (Command<>'configure' OR Status='pending') "
+						   "AND (Command<>'upgrade' OR (" + PendingUpgradeDispatch + ")) And (LastTry=0 or (" +
 						   std::to_string(Now) + "-LastTry)>" +
 						   std::to_string(CommandManager()->CommandRetry()) +
 						   ")) ORDER BY Submitted ASC "};

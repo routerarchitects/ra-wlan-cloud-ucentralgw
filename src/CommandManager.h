@@ -73,6 +73,7 @@ namespace OpenWifi {
 			APCommands::Commands &BusyCommand);
 		[[nodiscard]] CommandReservation ReserveNewUpgrade(const std::string &SerialNumber,
 			const std::string &UUID, bool OnlineOnly, std::string &BusyUUID, APCommands::Commands &BusyCommand);
+		static bool ValidUpgradeURI(const Poco::Dynamic::Var &Value);
 
 		struct CommandInfo {
 			std::uint64_t Id = 0;

@@ -67,7 +67,7 @@ namespace {
 
 	class TestConnection : public AP_Connection {
 	  public:
-		enum class FirstSend { Confirm, Hold, Disconnect, ReplyBeforeSendFailure };
+		enum class FirstSend { Confirm, Hold, Disconnect, ReplyBeforeSendFailure, ThrowAfterWrite };
 
 		TestConnection(const std::string &serial, AP_Server &server, FirstSend action, std::string reply)
 			: AP_Connection(Poco::Logger::root(), nullptr, Utils::SerialNumberToInt(serial)),
@@ -91,6 +91,9 @@ namespace {
 				Frames_.push_back(frame);
 			}
 			Ready_.notify_all();
+			if (first && Action_ == FirstSend::ThrowAfterWrite) {
+				throw Poco::IOException("Simulated loss of send confirmation");
+			}
 			if (first && Action_ == FirstSend::Disconnect) {
 				Disconnect();
 				return false;
@@ -601,8 +604,14 @@ namespace {
 									R"(,"onlineOnly":null)", R"(,"onlineOnly":true,"when":1)"}) {
 			ExpectGatewayError(Upgrade(serial, options), 1018);
 		}
+		for (const std::string options : {R"(,"uri":"")", R"(,"uri":"  ")", R"(,"uri":123)",
+										   R"(,"uri":null)", R"(,"uri":"https://")", R"(,"uri":"bad uri")"}) {
+			ExpectGatewayError(Post(serial, "upgrade", options), 1018);
+			ExpectGatewayError(Post(serial, "upgrade", options + OnlineOnly), 1018);
+			ExpectGatewayError(Post(serial, "upgrade", options + When(Utils::Now() + 3600)), 1018);
+		}
 		Check(connection->FrameCount() == 0 && CommandHistory(serial).empty(),
-			  "invalid online-only requests must send no frame and leave no record");
+			  "invalid upgrade requests must send no frame and leave no record");
 	}
 
 	void TestKafkaRejection(Gateway &gateway) {
@@ -793,6 +802,102 @@ namespace {
 			  "expiry must admit one new dispatch and retain the original record");
 		Check(DeleteCommand(uuid).status == OK && !StorageService()->GetCommand(uuid, removed),
 			  "single delete must accept legacy timed-out history even with a zero Completed timestamp");
+	}
+
+	void TestInvalidScheduledUpgrades(Gateway &gateway, const std::string &dbPath) {
+		const std::string serial = "020000000160";
+		CreateDevice(serial);
+		auto connection = gateway.Connect(serial);
+		Poco::Data::Session session("SQLite", dbPath);
+		const auto due = Utils::Now() + 3600;
+		for (std::string details : {
+				 R"({"uri":"https://example.test/secret?token=private")", "[]", "null", "{}",
+				 R"({"serial":"020000000160"})", R"({"serial":"020000000160","uri":42})",
+				 R"({"serial":"020000000160","uri":""})", R"({"serial":"020000000160","uri":"bad uri"})",
+				 R"({"uri":"https://example.test/secret"})", R"({"serial":1,"uri":"https://example.test/secret"})",
+				 R"({"serial":"020000000161","uri":"https://example.test/secret"})"}) {
+			auto uuid = ExpectPending(Upgrade(serial, When(due)), due);
+			session << "UPDATE CommandList SET Details=?, RunAt=0 WHERE UUID=?",
+				Poco::Data::Keywords::use(details), Poco::Data::Keywords::use(uuid), Poco::Data::Keywords::now;
+			RunScheduler();
+			const auto failed = CommandRecord(uuid);
+			Check(failed.Status == "failed" && failed.Executed == 0 && failed.Completed >= failed.Submitted &&
+					  failed.ErrorCode == 1018 && failed.ErrorText.find("upgrade") != std::string::npos &&
+					  failed.ErrorText.find("secret") == std::string::npos && !CommandManager()->IsCommandRunning(uuid) &&
+					  connection->FrameCount() == 0, "invalid stored upgrade must fail before dispatch: " + details);
+
+			auto older = Utils::Now() - CommandManager()->CommandTimeout() - 1;
+			session << "UPDATE CommandList SET Submitted=? WHERE UUID=?", Poco::Data::Keywords::use(older),
+				Poco::Data::Keywords::use(uuid), Poco::Data::Keywords::now;
+			RunScheduler();
+			const auto retained = CommandRecord(uuid);
+			Check(retained.Status == "failed" && retained.Executed == 0 && retained.Completed == failed.Completed &&
+					  connection->FrameCount() == 0, "expiry must preserve a terminal validation failure");
+		}
+		const auto valid = Upgrade(serial, OnlineOnly);
+		ExpectUpgradeResult(valid, connection->WaitForFrame(), "completed");
+		Check(connection->FrameCount() == 1, "invalid command history must allow the next valid online-only upgrade");
+	}
+
+	void TestInvalidUpgradeRace(Gateway &gateway, const std::string &dbPath) {
+		enum class Change { Cancel, Correct, Claim };
+		Poco::Data::Session session("SQLite", dbPath);
+		for (const auto change : {Change::Cancel, Change::Correct, Change::Claim}) {
+			const auto serial = "02000000016" + std::to_string(1 + static_cast<int>(change));
+			CreateDevice(serial);
+			auto uuid = ExpectPending(Upgrade(serial), 0);
+			auto original = CommandRecord(uuid);
+			session << "UPDATE CommandList SET Details='{' WHERE UUID=?",
+				Poco::Data::Keywords::use(uuid), Poco::Data::Keywords::now;
+			auto connection = gateway.Connect(serial);
+			{
+				PauseAtLog pause(Poco::Logger::get("CMD-MGR-SCHEDULER"),
+								 "Serial=" + serial + " Command=upgrade Preparing execution.");
+				Worker scheduler(RunScheduler);
+				pause.Wait();
+				if (change == Change::Cancel) {
+					Check(DeleteCommand(uuid).status == OK, "cancellation must win before validation");
+				} else if (change == Change::Correct) {
+					session << "UPDATE CommandList SET Details=? WHERE UUID=?", Poco::Data::Keywords::use(original.Details),
+						Poco::Data::Keywords::use(uuid), Poco::Data::Keywords::now;
+				} else {
+					session << "UPDATE CommandList SET Executed=Submitted WHERE UUID=?",
+						Poco::Data::Keywords::use(uuid), Poco::Data::Keywords::now;
+				}
+				pause.Resume();
+				scheduler.Finish();
+			}
+			Check(connection->FrameCount() == 0, "a stale invalid payload must never dispatch");
+			if (change == Change::Cancel) {
+				Check(CommandHistory(serial).empty(), "validation must not recreate a canceled command");
+			} else if (change == Change::Correct) {
+				Check(CommandRecord(uuid).Status == "pending" && CommandRecord(uuid).Details == original.Details,
+					  "validation must preserve a corrected payload");
+				RunScheduler();
+				Check(connection->FrameCount() == 1, "the scheduler must dispatch the corrected payload exactly once");
+				WaitForCommandStatus(uuid, "completed");
+			} else {
+				const auto claimed = CommandRecord(uuid);
+				Check(claimed.Status == "pending" && claimed.Executed > 0 && claimed.Completed == 0,
+					  "validation must not overwrite a concurrent dispatch claim");
+			}
+		}
+	}
+
+	void TestUpgradeTransportException(Gateway &gateway) {
+		const std::string serial = "020000000164";
+		CreateDevice(serial);
+		const auto uuid = ExpectPending(Upgrade(serial), 0);
+		auto connection = gateway.Connect(serial, Send::ThrowAfterWrite);
+		RunScheduler();
+		const auto retry = CommandRecord(uuid);
+		Check(connection->FrameCount() == 1 && retry.Status == "retrying" && retry.lastTry > 0 &&
+				  retry.Completed == 0 && retry.ErrorCode == 0,
+			  "a transport exception after writing must keep the existing retry protection");
+		ExpectUpgradeDeletionBusy(uuid);
+		const auto busy = ExpectGatewayError(Upgrade(serial, OnlineOnly), 1145);
+		Check(busy.find(uuid) != std::string::npos && connection->FrameCount() == 1,
+			  "a transport exception must keep the original upgrade blocking admission");
 	}
 
 	void TestUpgradeCancellationBeforeClaim(Gateway &gateway) {
@@ -1874,6 +1979,9 @@ int main(int argc, char **argv) {
 		Gateway gateway;
 
 		const auto dbPath = directory.path() + "/test.db";
+		TestInvalidScheduledUpgrades(gateway, dbPath);
+		TestInvalidUpgradeRace(gateway, dbPath);
+		TestUpgradeTransportException(gateway);
 		TestScheduledUpgradeSurvivesReconnectAndRestart(gateway, argv[0], config, dbPath);
 		TestUpgradeCancellationBeforeClaim(gateway);
 		TestUpgradeReplacementBeforeReservation(gateway);

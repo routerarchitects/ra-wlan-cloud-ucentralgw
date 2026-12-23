@@ -284,7 +284,8 @@ namespace OpenWifi {
 		bool GetNewestCommands(std::string &SerialNumber, uint64_t HowMany,
 							   std::vector<GWObjects::CommandDetails> &Commands);
 		bool SetCommandExecuted(std::string &CommandUUID);
-		bool StartUpgradeDispatch(std::string &CommandUUID);
+		// Returns true only when the validated command was claimed for dispatch.
+		bool PrepareUpgradeDispatch(GWObjects::CommandDetails &Command, bool ValidParameters);
 		void RetryUpgradeDispatch(std::string &CommandUUID);
 		bool SetCommandTimedOut(std::string &CommandUUID);
 		bool SetCommandStatus(std::string &CommandUUID, std::uint64_t Error, const char *ErrorText);

@@ -606,6 +606,8 @@ components:
       properties:
         uri:
           type: string
+          format: uri
+          description: Absolute firmware URI. HTTP and HTTPS URLs require a host.
         serialNumber:
           type: string
           description: Must match the serial number in the request path.
@@ -2924,7 +2926,8 @@ paths:
         400:
           description: >-
             The gateway returns ErrorCode 400 for an admission failure, such as invalid parameters,
-            a serial number mismatch, or a missing required firmware signature. For online-only requests,
+            a serial number mismatch, or a missing required firmware signature. An invalid firmware URI
+            returns '1018:' before queuing or sending the command. For online-only requests,
             ErrorDescription starts with '1029:' (OnlyWSSupported) in Kafka mode or with '1033:'
             (DeviceNotConnected) if the device is offline or disconnects before the send is confirmed.
             A busy device or an unresolved upgrade returns '1145:' (DeviceIsAlreadyBusy).
