@@ -37,7 +37,7 @@ namespace OpenWifi {
 			payload_->set("errorCode", static_cast<Poco::Int64>(*details_.ErrorCode));
 		}
 		if (!details_.ErrorText.empty()) {
-			payload_->set("errorMessage", details_.ErrorText);
+			payload_->set("errorText", details_.ErrorText);
 		}
 
 		// Only emit configuration payload on success (failed/timedout pass config_ == nullptr).
