@@ -433,6 +433,10 @@ namespace OpenWifi {
 								MyLogger,
 								fmt::format("{}: Serial={} Command={} Preparing execution.",
 											Cmd.UUID, Cmd.SerialNumber, Cmd.Command));
+							if (Command == APCommands::Commands::upgrade &&
+								!StorageService()->StartUpgradeDispatch(Cmd.UUID)) {
+								continue;
+							}
 							auto Params = P.parse(Cmd.Details).extract<Poco::JSON::Object::Ptr>();
 							if (Command == APCommands::Commands::configure) {
 								if (StorageService()->StartConfigureDispatch(Cmd.UUID)) {
@@ -456,7 +460,11 @@ namespace OpenWifi {
 									MyLogger,
 									fmt::format("{}: Serial={} Command={} Re-queued command.",
 												Cmd.UUID, Cmd.SerialNumber, Cmd.Command));
-								StorageService()->SetCommandLastTry(Cmd.UUID);
+								if (Command == APCommands::Commands::upgrade) {
+									StorageService()->RetryUpgradeDispatch(Cmd.UUID);
+								} else {
+									StorageService()->SetCommandLastTry(Cmd.UUID);
+								}
 							}
 						} catch (const Poco::Exception &E) {
 							poco_debug(

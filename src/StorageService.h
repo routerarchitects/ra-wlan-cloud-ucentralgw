@@ -49,7 +49,8 @@ namespace OpenWifi {
 			COMMAND_TIMEDOUT,
 			COMMAND_FAILED,
 			COMMAND_EXPIRED,
-			COMMAND_EXECUTING
+			COMMAND_EXECUTING,
+			COMMAND_RETRYING
 		};
 
 		inline OpenWifi::ScriptDB &ScriptDB() { return *ScriptDB_; }
@@ -68,6 +69,8 @@ namespace OpenWifi {
 				return "failed";
 			case CommandExecutionType::COMMAND_EXPIRED:
 				return "expired";
+			case CommandExecutionType::COMMAND_RETRYING:
+				return "retrying";
 			case CommandExecutionType::COMMAND_EXECUTING:
 			default:
 				return "executing";
@@ -260,7 +263,8 @@ namespace OpenWifi {
 									std::vector<GWObjects::CommandDetails> &Commands);
 		bool UpdateCommand(std::string &UUID, GWObjects::CommandDetails &Command);
 		bool GetCommand(const std::string &UUID, GWObjects::CommandDetails &Command);
-		bool DeleteCommand(std::string &UUID);
+		enum class CommandDeletion { Deleted, Protected, Failed };
+		CommandDeletion DeleteCommand(const GWObjects::CommandDetails &Command);
 		bool GetReadyToExecuteCommands(uint64_t Offset, uint64_t HowMany,
 									   std::vector<GWObjects::CommandDetails> &Commands);
 		bool CommandExecuted(std::string &UUID);
@@ -280,6 +284,8 @@ namespace OpenWifi {
 		bool GetNewestCommands(std::string &SerialNumber, uint64_t HowMany,
 							   std::vector<GWObjects::CommandDetails> &Commands);
 		bool SetCommandExecuted(std::string &CommandUUID);
+		bool StartUpgradeDispatch(std::string &CommandUUID);
+		void RetryUpgradeDispatch(std::string &CommandUUID);
 		bool SetCommandTimedOut(std::string &CommandUUID);
 		bool SetCommandStatus(std::string &CommandUUID, std::uint64_t Error, const char *ErrorText);
 
@@ -342,6 +348,12 @@ namespace OpenWifi {
 		inline Poco::Data::Session StartSession() { return Pool_->get(); }
 
 	  private:
+		// Pending upgrades block online-only admission even before their scheduled send.
+		inline static const std::string UnresolvedUpgrade =
+			"Command='upgrade' AND Status IN ('pending', 'executed', 'retrying') AND Completed=0";
+		// A retry can follow an uncertain send. Only a never-claimed pending upgrade can be canceled.
+		inline static const std::string CommandDeletionFilter =
+			" AND NOT COALESCE((" + UnresolvedUpgrade + " AND (Status<>'pending' OR Executed>0)), FALSE)";
 		bool ReadCommandRecord(Poco::Data::Session &Session, const std::string &UUID,
 							   GWObjects::CommandDetails &Command, bool LockRow = false);
 		bool FinishPendingConfiguration(Poco::Data::Session &Session, GWObjects::Device &Device, bool Applied);

@@ -617,7 +617,8 @@ namespace OpenWifi {
 
 		std::vector<std::string> Statements =
 		{
-			"delete from commandlist using devices where commandlist.serialnumber=devices.serialnumber and devices.simulated=true;",
+			"DELETE FROM CommandList USING Devices WHERE CommandList.SerialNumber=Devices.SerialNumber "
+			"AND Devices.Simulated=true" + CommandDeletionFilter,
 			"delete from healthchecks using devices where healthchecks.serialnumber=devices.serialnumber and devices.simulated=true;",
 			"delete from statistics using devices where statistics.serialnumber=devices.serialnumber and devices.simulated=true;",
 			"delete from devicelogs using devices where devicelogs.serialnumber=devices.serialnumber and devices.simulated=true;",
@@ -779,9 +780,12 @@ namespace OpenWifi {
 				Sess.begin();
 				Poco::Data::Statement Delete(Sess);
 
-				std::string St = fmt::format("DELETE FROM {} WHERE SerialNumber='{}'", tableName, SerialNumber);
+				auto St = fmt::format("DELETE FROM {} WHERE SerialNumber=?", tableName);
+				if (tableName == "CommandList") {
+					St += CommandDeletionFilter;
+				}
 				try {
-					Delete << St;
+					Delete << ConvertParams(St), Poco::Data::Keywords::use(SerialNumber);
 					Delete.execute();
 					Sess.commit();
 				} catch (...) {

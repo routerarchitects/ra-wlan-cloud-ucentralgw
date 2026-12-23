@@ -187,7 +187,10 @@ namespace OpenWifi::RESTAPI_RPC {
 			Logger.information(fmt::format("{},{}: Pending completion. Device is not connected.",
 										   Cmd.UUID, RPCID));
 			return SetCommandStatus(Cmd, Request, Response, Handler,
-									Storage::CommandExecutionType::COMMAND_PENDING, Logger);
+									Command == APCommands::Commands::upgrade
+										? Storage::CommandExecutionType::COMMAND_RETRYING
+										: Storage::CommandExecutionType::COMMAND_PENDING,
+									Logger);
 		}
 
 		if (!RetryLater && !Sent) {

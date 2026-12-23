@@ -56,6 +56,9 @@ namespace OpenWifi {
 
 	const static std::string DB_Command_InsertValues{"?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?"};
 
+	const static std::string PendingUpgradeDispatch =
+		"Command='upgrade' AND Status IN ('pending', 'retrying') AND Completed=0";
+
 	typedef Poco::Tuple<std::string, std::string, std::string, std::string, std::string,
 						std::string, std::string, std::string, uint64_t, uint64_t, uint64_t,
 						uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, std::string,
@@ -166,8 +169,8 @@ namespace OpenWifi {
 			Sess.begin();
 			Poco::Data::Statement Delete(Sess);
 
-			std::string St{"delete from CommandList where SerialNumber=? and command=? and "
-						   "completed=0 and UUID<>?"};
+			const auto St = "DELETE FROM CommandList WHERE SerialNumber=? AND Command=? "
+							"AND Completed=0 AND UUID<>?" + CommandDeletionFilter;
 			Delete << ConvertParams(St), Poco::Data::Keywords::use(SerialNumber),
 				Poco::Data::Keywords::use(Command), Poco::Data::Keywords::use(UUID);
 			Delete.execute();
@@ -521,9 +524,8 @@ namespace OpenWifi {
 		try {
 			Poco::Data::Session Sess = Pool_->get();
 			Poco::Data::Statement Select(Sess);
-			std::string Query{"SELECT UUID FROM CommandList WHERE SerialNumber=? AND "
-								  "Command='upgrade' AND Status IN ('pending', 'executed') AND Completed=0 "
-							  "ORDER BY Submitted ASC, UUID ASC"};
+			const auto Query = "SELECT UUID FROM CommandList WHERE SerialNumber=? AND "
+							   + UnresolvedUpgrade + " ORDER BY Submitted ASC, UUID ASC";
 			auto Serial = SerialNumber;
 			UUID.clear();
 			Select << ConvertParams(Query) + ComputeRange(0, 1), Poco::Data::Keywords::into(UUID),
@@ -588,35 +590,47 @@ namespace OpenWifi {
 			auto Session = Pool_->get();
 			Poco::Data::Transaction Transaction(Session);
 
-			using CommandRow = Poco::Tuple<std::string, std::string, std::string, std::string, uint64_t, uint64_t>;
-			std::vector<CommandRow> Commands;
-			std::string SQL = "SELECT UUID, SerialNumber, Command, Status, Executed, Completed "
-							  "FROM CommandList WHERE 1=1";
+			std::string Filters;
 			if (!SerialNumber.empty()) {
-				SQL += " AND SerialNumber=?";
+				Filters += " AND SerialNumber=?";
 			}
 			if (FromDate) {
-				SQL += " AND Submitted>=?";
+				Filters += " AND Submitted>=?";
 			}
 			if (ToDate) {
-				SQL += " AND Submitted<=?";
+				Filters += " AND Submitted<=?";
 			}
-			SQL += " ORDER BY SerialNumber, Submitted, UUID";
+			const auto BindFilters = [&](Poco::Data::Statement &Statement) {
+				if (!SerialNumber.empty()) {
+					Statement, Poco::Data::Keywords::use(SerialNumber);
+				}
+				if (FromDate) {
+					Statement, Poco::Data::Keywords::use(FromDate);
+				}
+				if (ToDate) {
+					Statement, Poco::Data::Keywords::use(ToDate);
+				}
+			};
+
+			// Let deletion compete directly with the upgrade claim in SQL. On SQLite this must
+			// be the first statement so the transaction cannot hold a stale read snapshot.
+			Poco::Data::Statement DeleteHistory(Session);
+			DeleteHistory << ConvertParams("DELETE FROM CommandList WHERE COALESCE(Command,'')<>'configure'" +
+										   Filters + CommandDeletionFilter);
+			BindFilters(DeleteHistory);
+			DeleteHistory.execute();
+
+			using ConfigureRow = Poco::Tuple<std::string, std::string, std::string, uint64_t, uint64_t>;
+			std::vector<ConfigureRow> Commands;
+			auto SQL = "SELECT UUID, SerialNumber, Status, Executed, Completed FROM CommandList "
+					   "WHERE Command='configure'" + Filters + " ORDER BY SerialNumber, Submitted, UUID";
 			if (dbType_ != sqlite) {
 				SQL += " FOR UPDATE";
 			}
 
 			Poco::Data::Statement Select(Session);
 			Select << ConvertParams(SQL), Poco::Data::Keywords::into(Commands);
-			if (!SerialNumber.empty()) {
-				Select, Poco::Data::Keywords::use(SerialNumber);
-			}
-			if (FromDate) {
-				Select, Poco::Data::Keywords::use(FromDate);
-			}
-			if (ToDate) {
-				Select, Poco::Data::Keywords::use(ToDate);
-			}
+			BindFilters(Select);
 			Select.execute();
 
 			struct PendingOwner {
@@ -625,9 +639,7 @@ namespace OpenWifi {
 			};
 			std::map<std::string, PendingOwner> Owners;
 			for (const auto &Command : Commands) {
-				if (Command.get<2>() == uCentralProtocol::CONFIGURE) {
-					Owners.try_emplace(Command.get<1>());
-				}
+				Owners.try_emplace(Command.get<1>());
 			}
 
 			// Lock command rows before device rows, in the same order as a scheduler claim.
@@ -650,21 +662,18 @@ namespace OpenWifi {
 			for (auto &Command : Commands) {
 				auto &UUID = Command.get<0>();
 				auto &Serial = Command.get<1>();
-				const auto &Type = Command.get<2>();
-				if (Type == uCentralProtocol::CONFIGURE) {
-					const auto &Status = Command.get<3>();
-					const auto Executed = Command.get<4>();
-					const auto Completed = Command.get<5>();
-					const auto &Owner = Owners.at(Serial);
-					const bool OwnsPending = Owner.UUID == UUID;
-					const bool Unsent = QueuedConfigure(Type, Status, Executed, Completed);
-					const bool Terminal = Completed != 0 || (Status == "expired" && Executed == 0);
-					if ((Owner.UUID.empty() && Owner.HasPayload) || (!Unsent && (OwnsPending || !Terminal))) {
-						continue;
-					}
-					if (OwnsPending) {
-						ClearQueuedConfigureOwner(Session, Serial, UUID);
-					}
+				const auto &Status = Command.get<2>();
+				const auto Executed = Command.get<3>();
+				const auto Completed = Command.get<4>();
+				const auto &Owner = Owners.at(Serial);
+				const bool OwnsPending = Owner.UUID == UUID;
+				const bool Unsent = QueuedConfigure(uCentralProtocol::CONFIGURE, Status, Executed, Completed);
+				const bool Terminal = Completed != 0 || (Status == "expired" && Executed == 0);
+				if ((Owner.UUID.empty() && Owner.HasPayload) || (!Unsent && (OwnsPending || !Terminal))) {
+					continue;
+				}
+				if (OwnsPending) {
+					ClearQueuedConfigureOwner(Session, Serial, UUID);
 				}
 				Deletable.push_back(UUID);
 			}
@@ -677,7 +686,7 @@ namespace OpenWifi {
 				for (auto Index = Start + 1; Index < End; ++Index) {
 					DeleteSQL += ",?";
 				}
-				DeleteSQL += ')';
+				DeleteSQL += ") AND Command='configure'";
 				Poco::Data::Statement Delete(Session);
 				Delete << ConvertParams(DeleteSQL);
 				for (auto Index = Start; Index < End; ++Index) {
@@ -757,6 +766,37 @@ namespace OpenWifi {
 		return false;
 	}
 
+	bool Storage::StartUpgradeDispatch(std::string &CommandUUID) {
+		try {
+			auto Session = Pool_->get();
+			auto Now = Utils::Now();
+			auto RetryBefore = Now - CommandManager()->CommandRetry();
+			// Commit the claim before sending so SQL deletion and dispatch cannot both win.
+			Poco::Data::Statement Claim(Session);
+			Claim << ConvertParams("UPDATE CommandList SET Executed=? WHERE UUID=? AND " +
+								   PendingUpgradeDispatch + " AND Executed=0 AND RunAt<=? AND (LastTry=0 OR LastTry<?)"),
+				Poco::Data::Keywords::use(Now), Poco::Data::Keywords::use(CommandUUID),
+				Poco::Data::Keywords::use(Now), Poco::Data::Keywords::use(RetryBefore);
+			return Claim.execute() == 1;
+		} catch (const Poco::Exception &E) {
+			Logger().log(E);
+			return false;
+		}
+	}
+
+	void Storage::RetryUpgradeDispatch(std::string &CommandUUID) {
+		try {
+			auto Session = Pool_->get();
+			auto Now = Utils::Now();
+			Session << ConvertParams("UPDATE CommandList SET Status='retrying', Executed=0, LastTry=? WHERE UUID=? AND " +
+									 PendingUpgradeDispatch + " AND Executed>0"),
+				Poco::Data::Keywords::use(Now), Poco::Data::Keywords::use(CommandUUID),
+				Poco::Data::Keywords::now;
+		} catch (const Poco::Exception &E) {
+			Logger().log(E);
+		}
+	}
+
 	bool Storage::SetCommandExecuted(std::string &CommandUUID) {
 		try {
 			Poco::Data::Session Sess = Pool_->get();
@@ -766,7 +806,9 @@ namespace OpenWifi {
 			auto Now = Utils::Now();
 			auto Status = to_string(Storage::CommandExecutionType::COMMAND_EXECUTED);
 
-			std::string St{"UPDATE CommandList SET Executed=?, Status=? WHERE UUID=?"};
+			const auto St =
+				"UPDATE CommandList SET Executed=CASE WHEN Command='upgrade' THEN Executed ELSE ? END, "
+				"Status=? WHERE UUID=? AND (Command<>'upgrade' OR (" + PendingUpgradeDispatch + " AND Executed>0))";
 
 			Update << ConvertParams(St), Poco::Data::Keywords::use(Now),
 				Poco::Data::Keywords::use(Status), Poco::Data::Keywords::use(CommandUUID);
@@ -911,33 +953,40 @@ namespace OpenWifi {
 			Poco::Data::Keywords::use(UUID), Poco::Data::Keywords::now;
 	}
 
-	bool Storage::DeleteCommand(std::string &UUID) {
+	Storage::CommandDeletion Storage::DeleteCommand(const GWObjects::CommandDetails &Command) {
 		try {
 			auto Sess = Pool_->get();
 			Poco::Data::Transaction Transaction(Sess);
-			GWObjects::CommandDetails Command;
-			if (!ReadCommandRecord(Sess, UUID, Command, true)) {
-				return false;
-			}
-			if (QueuedConfigure(Command)) {
-				ClearQueuedConfigureOwner(Sess, Command.SerialNumber, UUID);
+			auto UUID = Command.UUID;
+			if (Command.Command == uCentralProtocol::CONFIGURE) {
+				GWObjects::CommandDetails Current;
+				if (!ReadCommandRecord(Sess, UUID, Current, true)) {
+					return CommandDeletion::Failed;
+				}
+				if (QueuedConfigure(Current)) {
+					ClearQueuedConfigureOwner(Sess, Current.SerialNumber, UUID);
+				}
 			}
 			Poco::Data::Statement Delete(Sess);
 
-			std::string St{"DELETE FROM CommandList WHERE UUID=?"};
+			auto St = "DELETE FROM CommandList WHERE UUID=?" + CommandDeletionFilter;
 
 			Delete << ConvertParams(St), Poco::Data::Keywords::use(UUID);
-			Delete.execute();
+			if (Delete.execute() != 1) {
+				GWObjects::CommandDetails Current;
+				return Command.Command == uCentralProtocol::UPGRADE && ReadCommandRecord(Sess, UUID, Current)
+						   ? CommandDeletion::Protected : CommandDeletion::Failed;
+			}
 			Delete.reset(Sess);
 			St = "DELETE FROM FileUploads WHERE UUID=?";
 			Delete << ConvertParams(St), Poco::Data::Keywords::use(UUID);
 			Delete.execute();
 			Transaction.commit();
-			return true;
+			return CommandDeletion::Deleted;
 		} catch (const Poco::Exception &E) {
 			Logger().log(E);
 		}
-		return false;
+		return CommandDeletion::Failed;
 	}
 
 	bool Storage::GetNewestCommands(std::string &SerialNumber, uint64_t HowMany,
@@ -1340,7 +1389,7 @@ namespace OpenWifi {
 			Sess.begin();
 			Poco::Data::Statement Delete(Sess);
 
-			std::string St1{"delete from CommandList where Submitted<?"};
+			const auto St1 = "DELETE FROM CommandList WHERE Submitted<?" + CommandDeletionFilter;
 			Delete << ConvertParams(St1), Poco::Data::Keywords::use(Date);
 			Delete.execute();
 			Sess.commit();

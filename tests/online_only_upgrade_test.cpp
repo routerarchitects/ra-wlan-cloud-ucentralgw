@@ -528,44 +528,6 @@ namespace {
 		return connection;
 	}
 
-	void TestScheduledUpgradeSurvivesReconnectAndRestart(Gateway &gateway, const std::string &executable,
-														  const std::string &config, const std::string &dbPath) {
-		const std::string serial = "020000000111";
-		CreateDevice(serial);
-		auto uuid = ExpectPending(Upgrade(serial), 0);
-		auto first = gateway.Connect(serial, Send::Confirm, "");
-		RunScheduler();
-		const auto record = CommandRecord(uuid);
-		Check(first->FrameCount() == 1 && CommandManager()->IsCommandRunning(uuid) &&
-				  record.Status == "executed" && record.Executed > 0 && record.Completed == 0,
-			  "the scheduler must transmit the legacy upgrade and leave its acknowledgement outstanding");
-
-		first->Disconnect();
-		const auto configuration = DeviceRecord(serial).UUID;
-		auto reconnected = ExpectUnresolvedScheduledUpgrade(gateway, serial, uuid, configuration);
-		auto child = Poco::Process::launch(executable,
-			{"--check-scheduled-upgrade-after-restart", config, serial, uuid, std::to_string(configuration)});
-		Check(child.wait() == 0, "a fresh gateway must reject the second dispatch using the original database");
-
-		const std::string otherSerial = "020000000119";
-		CreateDevice(otherSerial);
-		auto other = gateway.Connect(otherSerial);
-		const auto otherUpgrade = Upgrade(otherSerial, OnlineOnly);
-		ExpectUpgradeResult(otherUpgrade, other->WaitForFrame(), "completed");
-
-		Poco::Data::Session session("SQLite", dbPath);
-		auto older = Utils::Now() - CommandManager()->CommandTimeout() - 1;
-		session << "UPDATE CommandList SET Submitted=? WHERE UUID=?", Poco::Data::Keywords::use(older),
-			Poco::Data::Keywords::use(uuid), Poco::Data::Keywords::now;
-		RunScheduler();
-		Check(CommandRecord(uuid).Status == "timedout" && first->FrameCount() == 1 && reconnected->FrameCount() == 0,
-			  "scheduler cleanup must expire the unresolved upgrade");
-		const auto upgrade = Upgrade(serial, OnlineOnly);
-		ExpectUpgradeResult(upgrade, reconnected->WaitForFrame(), "completed");
-		Check(reconnected->FrameCount() == 1 && CommandHistory(serial).size() == 2,
-			  "expiry must admit one new dispatch and retain the original record");
-	}
-
 	void TestInvalidOptions(Gateway &gateway) {
 		const std::string serial = "020000000091";
 		CreateDevice(serial);
@@ -651,7 +613,7 @@ namespace {
 	const std::string ScheduledOptions =
 		R"(,"UUID":1,"configuration":"{\"uuid\":1,\"unit\":{\"name\":\"scheduled-config\"}}")";
 
-	void DeleteConfigure(const std::string &uuid) {
+	HttpResponse DeleteCommand(const std::string &uuid) {
 		Test::MockHTTPServerResponse response;
 		Test::MockHTTPServerRequest request(response, "");
 		request.setMethod(Poco::Net::HTTPRequest::HTTP_DELETE);
@@ -665,7 +627,12 @@ namespace {
 		RESTAPI_command handler(bindings, Poco::Logger::root(), accounting, 1, true);
 		Worker worker([&] { handler.handleRequest(request, response); });
 		worker.Finish();
-		Check(response.getStatus() == OK, "scheduled configure cancellation must succeed");
+		const auto body = response.Body();
+		return {response.getStatus(), body.empty() ? Poco::JSON::Object::Ptr{} : Parse(body)};
+	}
+
+	void DeleteConfigure(const std::string &uuid) {
+		Check(DeleteCommand(uuid).status == OK, "scheduled configure cancellation must succeed");
 	}
 
 	Poco::Net::HTTPResponse::HTTPStatus BulkDeleteCommands(const std::string &serial, const std::string &dates = "") {
@@ -701,6 +668,180 @@ namespace {
 										   Storage::CommandExecutionType::COMMAND_COMPLETED, true),
 			  "could not seed completed command history");
 		return entry.UUID;
+	}
+
+	void ExpectUpgradeDeletionBusy(const std::string &uuid) {
+		const auto description = ExpectGatewayError(DeleteCommand(uuid), 1145);
+		Check(description.find(uuid) != std::string::npos, "deletion error must identify the protected upgrade");
+	}
+
+	void TestScheduledUpgradeSurvivesReconnectAndRestart(Gateway &gateway, const std::string &executable,
+														  const std::string &config, const std::string &dbPath) {
+		const std::string serial = "020000000111";
+		CreateDevice(serial);
+		auto uuid = ExpectPending(Upgrade(serial), 0);
+		auto first = gateway.Connect(serial, Send::Confirm, "");
+		RunScheduler();
+		const auto record = CommandRecord(uuid);
+		Check(first->FrameCount() == 1 && CommandManager()->IsCommandRunning(uuid) &&
+				  record.Status == "executed" && record.Executed > 0 && record.Completed == 0,
+			  "the scheduler must transmit the legacy upgrade and leave its acknowledgement outstanding");
+
+		ExpectUpgradeDeletionBusy(uuid);
+		Check(CommandManager()->IsCommandRunning(uuid), "rejecting deletion must preserve outstanding RPC tracking");
+		const auto terminal = AddTerminalCommand(serial, record.Submitted, "upgrade");
+		GWObjects::CommandDetails removed;
+		Check(BulkDeleteCommands(serial) == OK && !StorageService()->GetCommand(terminal, removed) &&
+				  CommandRecord(uuid).Executed == record.Executed,
+			  "bulk deletion must clean terminal history while retaining the executed upgrade");
+
+		const auto archived = AddTerminalCommand(serial, record.Submitted, "upgrade");
+		Check(StorageService()->RemoveCommandListRecordsOlderThan(record.Submitted + 1) &&
+				  !StorageService()->GetCommand(archived, removed) && CommandRecord(uuid).Executed == record.Executed,
+			  "history retention must delete finished rows and preserve the unresolved upgrade");
+
+		first->Disconnect();
+		const auto configuration = DeviceRecord(serial).UUID;
+		auto reconnected = ExpectUnresolvedScheduledUpgrade(gateway, serial, uuid, configuration);
+		const auto future = Utils::Now() + 3600;
+		const auto superseded = ExpectPending(Upgrade(serial, When(future)), future);
+		const auto replacement = ExpectPending(Upgrade(serial, When(future)), future);
+		Check(!StorageService()->GetCommand(superseded, removed) && DeleteCommand(replacement).status == OK &&
+				  CommandRecord(uuid).Executed == record.Executed,
+			  "legacy replacement must still replace unsent upgrades and retain the unresolved one");
+		auto child = Poco::Process::launch(executable,
+			{"--check-scheduled-upgrade-after-restart", config, serial, uuid, std::to_string(configuration)});
+		Check(child.wait() == 0, "a fresh gateway must reject the second dispatch after attempted deletion");
+
+		const std::string otherSerial = "020000000119";
+		CreateDevice(otherSerial);
+		auto other = gateway.Connect(otherSerial);
+		const auto otherUpgrade = Upgrade(otherSerial, OnlineOnly);
+		ExpectUpgradeResult(otherUpgrade, other->WaitForFrame(), "completed");
+
+		Poco::Data::Session session("SQLite", dbPath);
+		auto older = Utils::Now() - CommandManager()->CommandTimeout() - 1;
+		session << "UPDATE CommandList SET Submitted=? WHERE UUID=?", Poco::Data::Keywords::use(older),
+			Poco::Data::Keywords::use(uuid), Poco::Data::Keywords::now;
+		RunScheduler();
+		Check(CommandRecord(uuid).Status == "timedout" && first->FrameCount() == 1 && reconnected->FrameCount() == 0,
+			  "scheduler cleanup must expire the unresolved upgrade");
+		const auto upgrade = Upgrade(serial, OnlineOnly);
+		ExpectUpgradeResult(upgrade, reconnected->WaitForFrame(), "completed");
+		Check(reconnected->FrameCount() == 1 && CommandHistory(serial).size() == 2,
+			  "expiry must admit one new dispatch and retain the original record");
+		Check(DeleteCommand(uuid).status == OK && !StorageService()->GetCommand(uuid, removed),
+			  "single delete must accept legacy timed-out history even with a zero Completed timestamp");
+	}
+
+	void TestUpgradeCancellationBeforeClaim(Gateway &gateway) {
+		for (const bool bulk : {false, true}) {
+			const std::string serial = bulk ? "020000000151" : "020000000150";
+			CreateDevice(serial);
+			const auto uuid = ExpectPending(Upgrade(serial), 0);
+			auto connection = gateway.Connect(serial);
+			PauseAtLog pause(Poco::Logger::get("CMD-MGR-SCHEDULER"),
+							"Serial=" + serial + " Command=upgrade Preparing execution.");
+			Worker scheduler(RunScheduler);
+			pause.Wait();
+			const auto deleted = bulk ? BulkDeleteCommands(serial) : DeleteCommand(uuid).status;
+			pause.Resume();
+			scheduler.Finish();
+			Check(deleted == OK && connection->FrameCount() == 0 && CommandHistory(serial).empty(),
+				  "canceling an unsent upgrade must prevent dispatch even after the scheduler reads it");
+		}
+	}
+
+	void TestUpgradeDeletionDuringDispatch(Gateway &gateway) {
+		const std::string serial = "020000000152";
+		CreateDevice(serial);
+		const auto uuid = ExpectPending(Upgrade(serial), 0);
+		const auto terminal = AddTerminalCommand(serial, Utils::Now(), "upgrade");
+		auto connection = gateway.Connect(serial, Send::Hold, "");
+		Worker scheduler(RunScheduler);
+		const auto frame = connection->WaitForFrame();
+		const auto claimed = CommandRecord(uuid);
+		ExpectUpgradeDeletionBusy(uuid);
+		const auto bulk = BulkDeleteCommands(serial);
+		const auto tracked = CommandManager()->IsCommandRunning(uuid);
+		connection->Release();
+		scheduler.Finish();
+
+		GWObjects::CommandDetails removed;
+		Check(claimed.Status == "pending" && claimed.Completed == 0 && claimed.Executed > 0 &&
+				  bulk == OK && tracked && CommandRecord(uuid).Executed == claimed.Executed &&
+				  !StorageService()->GetCommand(terminal, removed) && connection->FrameCount() == 1,
+			  "both deletes must keep a claimed pending upgrade and its RPC, and bulk must remove terminal history");
+		connection->Respond(frame);
+		WaitForCommandStatus(uuid, "completed");
+		Check(DeleteCommand(uuid).status == OK && !StorageService()->GetCommand(uuid, removed),
+			  "single delete must allow the upgrade once its acknowledgement is recorded");
+	}
+
+	void TestUpgradeRetryPreservesProtection(Gateway &gateway, const std::string &dbPath) {
+		const std::string serial = "020000000153";
+		CreateDevice(serial);
+		auto uuid = ExpectPending(Upgrade(serial), 0);
+		auto first = gateway.Connect(serial, Send::Disconnect);
+		RunScheduler();
+		const auto retry = CommandRecord(uuid);
+		Check(first->FrameCount() == 1 && retry.Status == "retrying" && retry.Executed == 0 && retry.lastTry > 0,
+			  "a failed send must keep its usual retry time and record the attempted dispatch");
+		auto reconnected = gateway.Connect(serial);
+		ExpectUpgradeDeletionBusy(uuid);
+		Check(BulkDeleteCommands(serial) == OK && CommandRecord(uuid).Status == "retrying",
+			  "history deletion must preserve an upgrade queued to retry an uncertain send");
+		const auto busy = ExpectGatewayError(Upgrade(serial, OnlineOnly), 1145);
+		RunScheduler();
+		Check(busy.find(uuid) != std::string::npos && reconnected->FrameCount() == 0,
+			  "the stored attempt must block online-only dispatch and wait for the usual retry interval");
+
+		Poco::Data::Session session("SQLite", dbPath);
+		auto due = Utils::Now() - CommandManager()->CommandRetry() - 1;
+		session << "UPDATE CommandList SET LastTry=? WHERE UUID=?", Poco::Data::Keywords::use(due),
+			Poco::Data::Keywords::use(uuid), Poco::Data::Keywords::now;
+		RunScheduler();
+		WaitForCommandStatus(uuid, "completed");
+		Check(reconnected->FrameCount() == 1 && CommandRecord(uuid).Completed > 0,
+			  "the normal legacy retry must still complete the command with its original UUID");
+	}
+
+	void TestDirectUpgradeSendFailurePreservesProtection(Gateway &gateway) {
+		const std::string serial = "020000000154";
+		CreateDevice(serial);
+		auto first = gateway.Connect(serial, Send::Disconnect);
+		const auto response = Upgrade(serial);
+		Check(response.status == OK && response.body->getValue<std::string>("status") == "retrying" &&
+				  first->FrameCount() == 1, "an unconfirmed direct legacy send must enter the retry queue");
+		const auto uuid = response.body->getValue<std::string>("UUID");
+		auto reconnected = gateway.Connect(serial);
+		ExpectUpgradeDeletionBusy(uuid);
+		Check(BulkDeleteCommands(serial) == OK && CommandRecord(uuid).Status == "retrying",
+			  "both deletion routes must keep an unconfirmed direct send");
+		const auto busy = ExpectGatewayError(Upgrade(serial, OnlineOnly), 1145);
+		Check(busy.find(uuid) != std::string::npos && reconnected->FrameCount() == 0,
+			  "an unconfirmed direct send must still block a second online-only upgrade");
+		RunScheduler();
+		WaitForCommandStatus(uuid, "completed");
+		Check(reconnected->FrameCount() == 1, "the direct legacy upgrade must retain its normal retry behavior");
+	}
+
+	void TestDeviceDeletionPreservesUpgrade(Gateway &gateway) {
+		std::string serial = "020000000155";
+		CreateDevice(serial);
+		const auto uuid = ExpectPending(Upgrade(serial), 0);
+		auto first = gateway.Connect(serial, Send::Confirm, "");
+		RunScheduler();
+		Check(first->FrameCount() == 1 && CommandRecord(uuid).Status == "executed",
+			  "the scheduler must send the upgrade before device deletion");
+		first->Disconnect();
+
+		AddTerminalCommand(serial, Utils::Now(), "upgrade");
+		GWObjects::Device removed;
+		Check(StorageService()->DeleteDevice(serial) && !StorageService()->GetDevice(serial, removed),
+			  "device deletion must still remove the device record");
+		CreateDevice(serial);
+		ExpectUnresolvedScheduledUpgrade(gateway, serial, uuid, DeviceRecord(serial).UUID);
 	}
 
 	void ExpectCommittedConfiguration(const Frame &frame, const GWObjects::Device &committed) {
@@ -846,7 +987,7 @@ namespace {
 		const auto uuid = ExpectPending(Post(serial, "configure", ScheduledOptions + When(due)), due);
 		const auto expected = DeviceRecord(serial);
 		Poco::Data::Session session("SQLite", dbPath);
-		// Put the configure past the first delete batch so the injected failure must undo both writes.
+		// The injected configure deletion failure must roll back terminal history cleanup and owner cleanup.
 		session << "WITH RECURSIVE rows(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM rows WHERE n<256) "
 				   "INSERT INTO CommandList (UUID, SerialNumber, Command, Status, Submitted, Executed, Completed) "
 				   "SELECT printf('bulk-history-%03d',n), ?, 'reboot', 'completed', 1, 1, 1 FROM rows",
@@ -1629,6 +1770,11 @@ int main(int argc, char **argv) {
 
 		const auto dbPath = directory.path() + "/test.db";
 		TestScheduledUpgradeSurvivesReconnectAndRestart(gateway, argv[0], config, dbPath);
+		TestUpgradeCancellationBeforeClaim(gateway);
+		TestUpgradeDeletionDuringDispatch(gateway);
+		TestUpgradeRetryPreservesProtection(gateway, dbPath);
+		TestDirectUpgradeSendFailurePreservesProtection(gateway);
+		TestDeviceDeletionPreservesUpgrade(gateway);
 		TestSchedulerOverlap(gateway);
 		TestBulkCancelledConfigureReconciliation(gateway);
 		TestBulkDeletePreservesNewerConfigure(gateway);
