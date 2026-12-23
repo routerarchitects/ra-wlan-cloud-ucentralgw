@@ -14,42 +14,53 @@
 
 #include "AP_ServerProvider.h"
 #include "CommandManager.h"
+#include "ConfigureOutcomeEvaluator.h"
 #include "ParseWifiScan.h"
 #include "StorageService.h"
+#include "framework/MicroServiceFuncs.h"
 #include "framework/RESTAPI_Handler.h"
 #include "framework/ow_constants.h"
 #include "framework/utils.h"
 #include <GWKafkaEvents.h>
 
 namespace OpenWifi::RESTAPI_RPC {
-	void SetCommandStatus(GWObjects::CommandDetails &Cmd,
-						  [[maybe_unused]] Poco::Net::HTTPServerRequest &Request,
-						  [[maybe_unused]] Poco::Net::HTTPServerResponse &Response,
-						  RESTAPIHandler *Handler, OpenWifi::Storage::CommandExecutionType Status,
-						  [[maybe_unused]] Poco::Logger &Logger) {
-		if (StorageService()->AddCommand(Cmd.SerialNumber, Cmd, Status)) {
-			Poco::JSON::Object RetObj;
-			Cmd.to_json(RetObj);
-			if (Handler == nullptr) {
-				// nothing to process/return
-				return;
-			}
-			Poco::Net::HTTPResponse::HTTPStatus cmd_status = Poco::Net::HTTPResponse::HTTP_OK;
-            if (Cmd.ErrorCode > 0) {
-				// command returned error
-				cmd_status = Poco::Net::HTTPResponse::HTTP_BAD_REQUEST;
-				if (Cmd.Command == uCentralProtocol::CONFIGURE) {
-					// special handling for configure command
-					if (!Handler->GetBoolParameter("strict", false)) {
-						// in non-strict mode return success for failed configure command
-						cmd_status = Poco::Net::HTTPResponse::HTTP_OK;
+	namespace {
+		bool PersistCommandStatusAndRespond(GWObjects::CommandDetails &Cmd,
+											Poco::Net::HTTPServerResponse &Response,
+											RESTAPIHandler *Handler,
+											OpenWifi::Storage::CommandExecutionType Status,
+											[[maybe_unused]] Poco::Logger &Logger) {
+			(void)Response;
+			if (StorageService()->AddCommand(Cmd.SerialNumber, Cmd, Status)) {
+				Poco::JSON::Object RetObj;
+				Cmd.to_json(RetObj);
+				if (Handler == nullptr) {
+					return true;
+				}
+				Poco::Net::HTTPResponse::HTTPStatus cmd_status = Poco::Net::HTTPResponse::HTTP_OK;
+				if (Cmd.ErrorCode > 0) {
+					cmd_status = Poco::Net::HTTPResponse::HTTP_BAD_REQUEST;
+					if (Cmd.Command == uCentralProtocol::CONFIGURE) {
+						if (!Handler->GetBoolParameter("strict", false)) {
+							cmd_status = Poco::Net::HTTPResponse::HTTP_OK;
+						}
 					}
 				}
+				Handler->ReturnObject(RetObj, cmd_status);
+				return true;
 			}
-			return Handler->ReturnObject(RetObj, cmd_status);
+			if (Handler != nullptr)
+				Handler->ReturnStatus(Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR);
+			return false;
 		}
-		if (Handler != nullptr)
-			return Handler->ReturnStatus(Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR);
+	} // namespace
+
+	void SetCommandStatus(GWObjects::CommandDetails &Cmd,
+						  [[maybe_unused]] Poco::Net::HTTPServerRequest &Request,
+						  Poco::Net::HTTPServerResponse &Response,
+						  RESTAPIHandler *Handler, OpenWifi::Storage::CommandExecutionType Status,
+						  Poco::Logger &Logger) {
+		PersistCommandStatusAndRespond(Cmd, Response, Handler, Status, Logger);
 	}
 
 	void WaitForCommand(uint64_t RPCID, APCommands::Commands Command, bool RetryLater,
@@ -57,7 +68,8 @@ namespace OpenWifi::RESTAPI_RPC {
 						Poco::Net::HTTPServerRequest &Request,
 						Poco::Net::HTTPServerResponse &Response,
 						std::chrono::milliseconds WaitTimeInMs, Poco::JSON::Object *ObjectToReturn,
-						RESTAPIHandler *Handler, Poco::Logger &Logger, bool Deferred) {
+						RESTAPIHandler *Handler, Poco::Logger &Logger, bool Deferred,
+						bool *OutShouldRollback) {
 
 		Logger.information(fmt::format("{},{}: New {} command. User={} Serial={} Details={}. ", Cmd.UUID,
 									   RPCID, Cmd.Command, Cmd.SubmittedBy, Cmd.SerialNumber, Cmd.Details));
@@ -114,6 +126,88 @@ namespace OpenWifi::RESTAPI_RPC {
 			std::chrono::duration<double, std::milli> rpc_execution_time =
 				std::chrono::high_resolution_clock::now() - rpc_submitted;
 			auto rpc_answer = rpc_future.get();
+
+			if (Cmd.Command == uCentralProtocol::CONFIGURE) {
+				ConfigureCommandMetadata Meta;
+				const bool HasMeta = ExtractConfigureMetadata(Cmd.Details, Meta);
+				const bool AllowError1 =
+					MicroServiceConfigGetBool("configure.kafka.allow_error1_success", true);
+
+				ConfigureOutcomeDecision Decision;
+				EvaluateConfigureReply(Cmd.SerialNumber, Meta.ConfigurationUUID, rpc_answer,
+									   AllowError1, Decision);
+
+				if (OutShouldRollback != nullptr) {
+					*OutShouldRollback = Decision.ShouldRollbackDevices;
+				}
+
+				if (rpc_answer && rpc_answer->has(uCentralProtocol::RESULT)) {
+					std::stringstream ResultText;
+					Poco::JSON::Stringifier::stringify(rpc_answer->get(uCentralProtocol::RESULT),
+													   ResultText);
+					Cmd.Results = ResultText.str();
+				}
+				Cmd.ErrorCode = Decision.HasExplicitError ? Decision.ExplicitErrorCode : 0;
+				Cmd.ErrorText = Decision.SanitizedErrorText;
+				Cmd.executionTime = rpc_execution_time.count();
+				Cmd.Completed = Utils::Now();
+
+				if (!Decision.ValidEnvelopeAndIdentity || !HasMeta) {
+					Cmd.Status = "failed";
+					Logger.information(fmt::format("{},{}: Configure confirmation failed: {}.",
+												   Cmd.UUID, RPCID, Decision.SanitizedErrorText));
+					if (PersistCommandStatusAndRespond(Cmd, Response, Handler,
+													   Storage::CommandExecutionType::COMMAND_FAILED,
+													   Logger) &&
+						HasMeta) {
+						EmitConfigureOutcomeKafkaEvent(Cmd.SerialNumber, Cmd.Completed, Cmd.UUID,
+													   Meta.ConfigurationUUID, Decision, nullptr);
+					}
+					return;
+				}
+
+				Cmd.Status = "completed";
+				const bool StrictFail =
+					(Cmd.ErrorCode != 0 && Handler && Handler->GetBoolParameter("strict", false));
+				if (StrictFail) {
+					Decision.CanonicalSuccess = false;
+					Logger.information(
+						fmt::format("Command failed with error on device: {}  Reason: {}.",
+									Cmd.ErrorCode, Cmd.ErrorText));
+					if (PersistCommandStatusAndRespond(Cmd, Response, Handler,
+													   Storage::CommandExecutionType::COMMAND_FAILED,
+													   Logger)) {
+						EmitConfigureOutcomeKafkaEvent(Cmd.SerialNumber, Cmd.Completed, Cmd.UUID,
+													   Meta.ConfigurationUUID, Decision, nullptr);
+					}
+					return;
+				}
+
+				if (!StorageService()->AddCommand(
+						Cmd.SerialNumber, Cmd, Storage::CommandExecutionType::COMMAND_COMPLETED)) {
+					if (Handler != nullptr) {
+						Handler->ReturnStatus(Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR);
+					}
+					return;
+				}
+
+				EmitConfigureOutcomeKafkaEvent(
+					Cmd.SerialNumber, Cmd.Completed, Cmd.UUID, Meta.ConfigurationUUID, Decision,
+					Decision.CanonicalSuccess ? Meta.Config : nullptr);
+
+				if (ObjectToReturn && Handler) {
+					Handler->ReturnObject(*ObjectToReturn);
+				} else {
+					Poco::JSON::Object O;
+					Cmd.to_json(O);
+					if (Handler)
+						Handler->ReturnObject(O);
+				}
+				Logger.information(
+					fmt::format("{},{}: Completed in {:.3f}ms.", Cmd.UUID, RPCID, Cmd.executionTime));
+				return;
+			}
+
 			if (!rpc_answer->has(uCentralProtocol::RESULT) ||
 				!rpc_answer->isObject(uCentralProtocol::RESULT)) {
 				SetCommandStatus(Cmd, Request, Response, Handler,

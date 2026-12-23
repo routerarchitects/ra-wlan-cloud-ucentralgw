@@ -18,6 +18,8 @@
 #include "AP_ServerProvider.h"
 #include "AP_WS_Server.h"
 #include "CommandManager.h"
+#include "ConfigureOutcomeEvaluator.h"
+#include "GWKafkaEvents.h"
 #include "StorageService.h"
 #include "framework/MicroServiceFuncs.h"
 #include "framework/ow_constants.h"
@@ -48,7 +50,7 @@ namespace OpenWifi {
 						if (ID > 1) {
 							poco_debug(Logger(), fmt::format("({}): Processing {} response.",
 															 SerialNumberStr, ID));
-							std::lock_guard Lock(LocalMutex_);
+							std::unique_lock<std::mutex> Lock(LocalMutex_);
 							auto RPC = OutStandingRequests_.find(ID);
 							if (RPC == OutStandingRequests_.end()) {
 								poco_debug(Logger(), fmt::format("({}): RPC {} cannot be found.",
@@ -73,12 +75,18 @@ namespace OpenWifi {
 								} else if (RPC->second.Command == APCommands::Commands::telemetry) {
 									CompleteTelemetryCommand(RPC->second, Payload,
 															 rpc_execution_time);
-								} else if (RPC->second.Command == APCommands::Commands::configure && RPC->second.rpc_entry==nullptr) {
-									CompleteConfigureCommand(RPC->second, Payload,
-															 rpc_execution_time);
+								} else if (RPC->second.Command == APCommands::Commands::configure &&
+										   RPC->second.rpc_entry == nullptr) {
+									CommandInfo AsyncCmd = RPC->second;
+									AsyncCmd.State = 0;
+									OutStandingRequests_.erase(ID);
+									Lock.unlock();
+									CompleteConfigureCommand(AsyncCmd, Payload, rpc_execution_time);
 								} else {
-									StorageService()->CommandCompleted(RPC->second.UUID, Payload,
-																	   rpc_execution_time, true);
+									if (RPC->second.Command != APCommands::Commands::configure) {
+										StorageService()->CommandCompleted(
+											RPC->second.UUID, Payload, rpc_execution_time, true);
+									}
 									if (RPC->second.rpc_entry) {
 										TmpRpcEntry = RPC->second.rpc_entry;
 									}
@@ -120,39 +128,81 @@ namespace OpenWifi {
 	}
 
 	bool CommandManager::CompleteConfigureCommand(
-		CommandInfo &Command, [[maybe_unused]] const Poco::JSON::Object::Ptr &Payload,
+		CommandInfo &Command, const Poco::JSON::Object::Ptr &Payload,
 		std::chrono::duration<double, std::milli> rpc_execution_time) {
-		std::shared_ptr<promise_type_t> TmpRpcEntry;
-
-		if (Command.rpc_entry) {
-			TmpRpcEntry = Command.rpc_entry;
+		// Called outside LocalMutex_ so primary-key DB lookup, Devices update, and Kafka publish
+		// never block CommandManager mutex operations.
+		GWObjects::CommandDetails Cmd;
+		if (!StorageService()->GetCommand(Command.UUID, Cmd)) {
+			poco_warning(Logger(),
+						 fmt::format("{}: Missing persisted CommandList record; failing closed "
+									 "without Kafka emit.",
+									 Command.UUID));
+			return false;
 		}
 
-		StorageService()->CommandCompleted(Command.UUID, Payload, rpc_execution_time, true);
-
-		if (Payload->has("result")) {
-			auto Result = Payload->getObject("result");
-			if (Result->has("status") && Result->has("serial")) {
-				auto Status = Result->getObject("status");
-				auto SerialNumber = Result->get("serial").toString();
-				std::uint64_t Error = Status->get("error");
-				if (Error == 2) {
-					StorageService()->RollbackDeviceConfigurationChange(SerialNumber);
-				} else {
-					StorageService()->CompleteDeviceConfigurationChange(SerialNumber);
-				}
+		ConfigureCommandMetadata Meta;
+		if (!ExtractConfigureMetadata(Cmd.Details, Meta)) {
+			poco_warning(Logger(),
+						 fmt::format("{}: Missing or invalid configuration metadata in Details; "
+									 "failing closed without Kafka emit.",
+									 Command.UUID));
+			Cmd.Status = "failed";
+			Cmd.Completed = Utils::Now();
+			if (Cmd.Executed == 0) {
+				Cmd.Executed = Cmd.Completed;
 			}
+			Cmd.ErrorText = "Configuration metadata missing or invalid";
+			StorageService()->UpdateCommand(Command.UUID, Cmd);
+			return false;
+		}
+
+		const bool AllowError1 =
+			MicroServiceConfigGetBool("configure.kafka.allow_error1_success", true);
+		ConfigureOutcomeDecision Decision;
+		EvaluateConfigureReply(Cmd.SerialNumber, Meta.ConfigurationUUID, Payload, AllowError1,
+							   Decision);
+
+		const std::uint64_t OutcomeTs = Utils::Now();
+		bool Persisted = false;
+		if (Decision.ValidEnvelopeAndIdentity) {
+			Persisted = StorageService()->CommandCompleted(Command.UUID, Payload, rpc_execution_time,
+														   true);
 		} else {
+			Cmd.Status = "failed";
+			Cmd.Completed = OutcomeTs;
+			if (Cmd.Executed == 0) {
+				Cmd.Executed = OutcomeTs;
+			}
+			if (Payload && Payload->has(uCentralProtocol::RESULT)) {
+				std::stringstream ResultText;
+				Poco::JSON::Stringifier::stringify(Payload->get(uCentralProtocol::RESULT),
+												   ResultText);
+				Cmd.Results = ResultText.str();
+			}
+			Cmd.ErrorCode = Decision.HasExplicitError ? Decision.ExplicitErrorCode : 0;
+			Cmd.ErrorText = Decision.SanitizedErrorText;
+			Persisted = StorageService()->UpdateCommand(Command.UUID, Cmd);
 		}
-		Command.State = 0;
 
-		if (Command.rpc_entry) {
-			TmpRpcEntry = Command.rpc_entry;
+		if (!Persisted) {
+			poco_error(Logger(),
+					   fmt::format("{}: Failed persisting configure outcome; suppressing Kafka emit.",
+								   Command.UUID));
+			return false;
 		}
 
-		OutStandingRequests_.erase(Command.Id);
-		if (TmpRpcEntry != nullptr)
-			TmpRpcEntry->set_value(Payload);
+		std::string TargetSerial = Cmd.SerialNumber;
+		if (Decision.ShouldRollbackDevices) {
+			StorageService()->RollbackDeviceConfigurationChange(TargetSerial,
+																  Meta.ConfigurationUUID);
+		} else {
+			StorageService()->CompleteDeviceConfigurationChange(TargetSerial);
+		}
+
+		EmitConfigureOutcomeKafkaEvent(Cmd.SerialNumber, OutcomeTs, Cmd.UUID,
+									   Meta.ConfigurationUUID, Decision,
+									   Decision.CanonicalSuccess ? Meta.Config : nullptr);
 		return true;
 	}
 
@@ -248,31 +298,49 @@ namespace OpenWifi {
 	}
 
 	void CommandManager::onJanitorTimer([[maybe_unused]] Poco::Timer &timer) {
-		std::lock_guard Lock(LocalMutex_);
 		Utils::SetThreadName("cmd:janitor");
 		Poco::Logger &MyLogger = Poco::Logger::get("CMD-MGR-JANITOR");
 		std::string TimeOutError("No response.");
 
-		auto now = std::chrono::high_resolution_clock::now();
-		for (auto request = OutStandingRequests_.begin(); request != OutStandingRequests_.end();) {
-			std::chrono::duration<double, std::milli> delta = now - request->second.submitted;
-			if (delta > 10min) {
-				MyLogger.debug(fmt::format("{}: Command={} for {} Timed out.", request->second.UUID,
-										   APCommands::to_string(request->second.Command),
-										   Utils::IntToSerialNumber(request->second.SerialNumber)));
-				if ((request->second.Command == APCommands::Commands::script &&
-					 request->second.Deferred) ||
-					(request->second.Command == APCommands::Commands::trace)) {
-					StorageService()->CancelWaitFile(request->second.UUID, TimeOutError);
+		struct TimedOutJanitorEntry {
+			std::string UUID;
+			bool CancelWait = false;
+		};
+		std::vector<TimedOutJanitorEntry> TimedOutEntries;
+		std::size_t RemainingOutstanding = 0;
+
+		{
+			std::lock_guard Lock(LocalMutex_);
+			auto now = std::chrono::high_resolution_clock::now();
+			for (auto request = OutStandingRequests_.begin();
+				 request != OutStandingRequests_.end();) {
+				std::chrono::duration<double, std::milli> delta = now - request->second.submitted;
+				if (delta > 10min) {
+					MyLogger.debug(
+						fmt::format("{}: Command={} for {} Timed out.", request->second.UUID,
+									APCommands::to_string(request->second.Command),
+									Utils::IntToSerialNumber(request->second.SerialNumber)));
+					const bool CancelWait =
+						((request->second.Command == APCommands::Commands::script &&
+						  request->second.Deferred) ||
+						 (request->second.Command == APCommands::Commands::trace));
+					TimedOutEntries.push_back(
+						TimedOutJanitorEntry{request->second.UUID, CancelWait});
+					request = OutStandingRequests_.erase(request);
+				} else {
+					++request;
 				}
-				StorageService()->SetCommandTimedOut(request->second.UUID);
-				request = OutStandingRequests_.erase(request);
-			} else {
-				++request;
 			}
+			RemainingOutstanding = OutStandingRequests_.size();
 		}
-		poco_information(MyLogger,
-						 fmt::format("Outstanding-requests {}", OutStandingRequests_.size()));
+
+		for (auto &Entry : TimedOutEntries) {
+			if (Entry.CancelWait) {
+				StorageService()->CancelWaitFile(Entry.UUID, TimeOutError);
+			}
+			StorageService()->SetCommandTimedOut(Entry.UUID);
+		}
+		poco_information(MyLogger, fmt::format("Outstanding-requests {}", RemainingOutstanding));
 	}
 
 	bool CommandManager::IsCommandRunning(const std::string &C) {

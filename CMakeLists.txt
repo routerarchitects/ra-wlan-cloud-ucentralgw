@@ -164,6 +164,7 @@ add_executable( owgw
         src/AP_WS_Server.cpp src/AP_WS_Server.h
         src/StorageService.cpp src/StorageService.h
         src/CommandManager.cpp src/CommandManager.h
+        src/ConfigureOutcomeEvaluator.cpp src/ConfigureOutcomeEvaluator.h
         src/CentralConfig.cpp src/CentralConfig.h
         src/FileUploader.cpp src/FileUploader.h
         src/OUIServer.cpp src/OUIServer.h
@@ -279,4 +280,17 @@ if(BUILD_TESTING AND NOT SMALL_BUILD)
     endif()
 
     add_test(NAME devices_delta_test COMMAND devices_delta_test)
+
+    add_executable(configure_outcome_test
+            tests/configure_outcome_test.cpp
+            src/ConfigureOutcomeEvaluator.cpp
+    )
+    target_link_libraries(configure_outcome_test PRIVATE
+            ${Poco_LIBRARIES}
+    )
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(configure_outcome_test PRIVATE PocoJSON)
+    endif()
+
+    add_test(NAME configure_outcome_test COMMAND configure_outcome_test)
 endif()
