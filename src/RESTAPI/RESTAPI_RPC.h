@@ -27,7 +27,8 @@ namespace OpenWifi::RESTAPI_RPC {
 						Poco::Net::HTTPServerRequest &Request,
 						Poco::Net::HTTPServerResponse &Response,
 						std::chrono::milliseconds WaitTimeInMs, Poco::JSON::Object *ObjectToReturn,
-						RESTAPIHandler *Handler, Poco::Logger &Logger, bool Deferred = false);
+						RESTAPIHandler *Handler, Poco::Logger &Logger, bool Deferred = false,
+						bool *OutShouldRollback = nullptr);
 
 	void SetCommandStatus(GWObjects::CommandDetails &Cmd, Poco::Net::HTTPServerRequest &Request,
 						  Poco::Net::HTTPServerResponse &Response, RESTAPIHandler *handler,

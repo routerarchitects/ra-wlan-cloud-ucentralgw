@@ -19,12 +19,73 @@
 
 #include "AP_ServerProvider.h"
 #include "CommandManager.h"
+#include "ConfigureOutcomeEvaluator.h"
 #include "Daemon.h"
 #include "FileUploader.h"
+#include "GWKafkaEvents.h"
 #include "StorageService.h"
 #include "framework/utils.h"
 
 namespace OpenWifi {
+	namespace {
+		struct ConfigureTimeoutCandidate {
+			std::string UUID;
+			std::string SerialNumber;
+			std::uint64_t ConfigurationUUID = 0;
+		};
+
+		void TransitionCommandsByCondition(
+			Storage &Store, Poco::Data::Session &Sess, const std::string &TimeConditionSql,
+			std::uint64_t Now, std::uint64_t CutoffTime,
+			Storage::CommandExecutionType TargetStatus,
+			std::vector<ConfigureTimeoutCandidate> &TransitionedConfigures) {
+			const auto StatusStr = Store.to_string(TargetStatus);
+
+			Sess.begin();
+
+			using RowTuple = Poco::Tuple<std::string, std::string, std::string>;
+			std::vector<RowTuple> ConfigureRows;
+			Poco::Data::Statement SelectConfigure(Sess);
+			const std::string SelectSql =
+				"SELECT UUID, SerialNumber, Details FROM CommandList WHERE " + TimeConditionSql +
+				" AND Command='configure' AND Status IN ('pending', 'executed', 'executing')";
+			SelectConfigure << Store.ConvertParams(SelectSql),
+				Poco::Data::Keywords::into(ConfigureRows), Poco::Data::Keywords::use(CutoffTime);
+			SelectConfigure.execute();
+
+			for (const auto &Row : ConfigureRows) {
+				std::string RowUUID = Row.get<0>();
+				const std::string &RowSerial = Row.get<1>();
+				const std::string &RowDetails = Row.get<2>();
+
+				Poco::Data::Statement UpdateOne(Sess);
+				std::string TargetSt = StatusStr;
+				const std::string UpdateOneSql =
+					"UPDATE CommandList SET Executed=?, Status=? WHERE UUID=? "
+					"AND Status IN ('pending', 'executed', 'executing')";
+				UpdateOne << Store.ConvertParams(UpdateOneSql), Poco::Data::Keywords::use(Now),
+					Poco::Data::Keywords::use(TargetSt), Poco::Data::Keywords::use(RowUUID);
+				if (UpdateOne.execute() > 0) {
+					ConfigureCommandMetadata Meta;
+					if (ExtractConfigureMetadata(RowDetails, Meta) && Meta.HasValidUUID) {
+						TransitionedConfigures.push_back(
+							ConfigureTimeoutCandidate{RowUUID, RowSerial, Meta.ConfigurationUUID});
+					}
+				}
+			}
+
+			Poco::Data::Statement UpdateOthers(Sess);
+			std::string TargetOtherSt = StatusStr;
+			const std::string UpdateOthersSql =
+				"UPDATE CommandList SET Executed=?, Status=? WHERE " + TimeConditionSql +
+				" AND Command<>'configure' AND Status IN ('pending', 'executed', 'executing')";
+			UpdateOthers << Store.ConvertParams(UpdateOthersSql), Poco::Data::Keywords::use(Now),
+				Poco::Data::Keywords::use(TargetOtherSt), Poco::Data::Keywords::use(CutoffTime);
+			UpdateOthers.execute();
+
+			Sess.commit();
+		}
+	} // namespace
 
 	const static std::string DB_Command_SelectFields{"UUID, "
 													 "SerialNumber, "
@@ -404,18 +465,15 @@ namespace OpenWifi {
 	void Storage::RemovedExpiredCommands() {
 		try {
 			Poco::Data::Session Sess = Pool_->get();
-			Sess.begin();
-			Poco::Data::Statement Update(Sess);
-
 			auto Now = Utils::Now(), Window = Now - CommandManager()->CommandTimeout();
-			auto Status = to_string(Storage::CommandExecutionType::COMMAND_EXPIRED);
-
-			std::string St{
-				"UPDATE CommandList SET Executed=?, Status=? WHERE submitted<? and executed=0"};
-			Update << ConvertParams(St), Poco::Data::Keywords::use(Now),
-				Poco::Data::Keywords::use(Status), Poco::Data::Keywords::use(Window);
-			Update.execute();
-			Sess.commit();
+			std::vector<ConfigureTimeoutCandidate> TransitionedConfigures;
+			TransitionCommandsByCondition(*this, Sess, "Submitted<? AND Executed=0", Now, Window,
+										  Storage::CommandExecutionType::COMMAND_EXPIRED,
+										  TransitionedConfigures);
+			for (const auto &Item : TransitionedConfigures) {
+				EmitConfigureTimeoutKafkaEvent(Item.SerialNumber, Now, Item.UUID,
+											   Item.ConfigurationUUID);
+			}
 		} catch (const Poco::Exception &E) {
 			Logger().log(E);
 		}
@@ -444,16 +502,15 @@ namespace OpenWifi {
 	void Storage::RemoveTimedOutCommands() {
 		try {
 			Poco::Data::Session Sess = Pool_->get();
-			Sess.begin();
-			Poco::Data::Statement Update(Sess);
-
 			auto Now = Utils::Now(), Window = Now - CommandManager()->CommandTimeout();
-			std::string St{"UPDATE CommandList SET Executed=?, Status='timedout' WHERE Submitted<? "
-						   "and completed=0"};
-			Update << ConvertParams(St), Poco::Data::Keywords::use(Now),
-				Poco::Data::Keywords::use(Window);
-			Update.execute();
-			Sess.commit();
+			std::vector<ConfigureTimeoutCandidate> TransitionedConfigures;
+			TransitionCommandsByCondition(*this, Sess, "Submitted<? AND Completed=0", Now, Window,
+										  Storage::CommandExecutionType::COMMAND_TIMEDOUT,
+										  TransitionedConfigures);
+			for (const auto &Item : TransitionedConfigures) {
+				EmitConfigureTimeoutKafkaEvent(Item.SerialNumber, Now, Item.UUID,
+											   Item.ConfigurationUUID);
+			}
 		} catch (const Poco::Exception &E) {
 			Logger().log(E);
 		}
@@ -467,12 +524,32 @@ namespace OpenWifi {
 
 			auto Now = Utils::Now();
 			auto Status = to_string(Storage::CommandExecutionType::COMMAND_TIMEDOUT);
-			std::string St{"UPDATE CommandList SET Executed=?, Status=? WHERE UUID=?"};
+			std::string St{
+				"UPDATE CommandList SET Executed=?, Status=? WHERE UUID=? "
+				"AND Status IN ('pending', 'executed', 'executing')"};
 
 			Update << ConvertParams(St), Poco::Data::Keywords::use(Now),
 				Poco::Data::Keywords::use(Status), Poco::Data::Keywords::use(CommandUUID);
-			Update.execute();
+			const auto Affected = Update.execute();
+
+			std::string SerialNumber, CommandName, DetailsStr;
+			if (Affected > 0) {
+				Poco::Data::Statement Select(Sess);
+				std::string SelectSt{"SELECT SerialNumber, Command, Details FROM CommandList WHERE UUID=?"};
+				Select << ConvertParams(SelectSt), Poco::Data::Keywords::into(SerialNumber),
+					Poco::Data::Keywords::into(CommandName), Poco::Data::Keywords::into(DetailsStr),
+					Poco::Data::Keywords::use(CommandUUID);
+				Select.execute();
+			}
 			Sess.commit();
+
+			if (Affected > 0 && CommandName == uCentralProtocol::CONFIGURE) {
+				ConfigureCommandMetadata Meta;
+				if (ExtractConfigureMetadata(DetailsStr, Meta) && Meta.HasValidUUID) {
+					EmitConfigureTimeoutKafkaEvent(SerialNumber, Now, CommandUUID,
+												   Meta.ConfigurationUUID);
+				}
+			}
 			return true;
 		} catch (const Poco::Exception &E) {
 			Logger().log(E);

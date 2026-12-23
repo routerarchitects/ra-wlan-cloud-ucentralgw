@@ -139,7 +139,8 @@ namespace OpenWifi {
 		bool SetPendingDeviceConfiguration(std::string &SerialNumber, std::string &Configuration,
 										   uint64_t &NewUUID);
 
-		bool RollbackDeviceConfigurationChange(std::string &SerialNumber);
+		bool RollbackDeviceConfigurationChange(std::string &SerialNumber,
+											   uint64_t ExpectedPendingUUID = 0);
 		bool CompleteDeviceConfigurationChange(Poco::Data::Session &Session,
 											   std::string &SerialNumber);
 		bool CompleteDeviceConfigurationChange(std::string &SerialNumber);

@@ -332,11 +332,21 @@ namespace OpenWifi {
 		return false;
 	}
 */
-	bool Storage::RollbackDeviceConfigurationChange(std::string & SerialNumber) {
+	bool Storage::RollbackDeviceConfigurationChange(std::string & SerialNumber,
+													uint64_t ExpectedPendingUUID) {
 		try {
 			GWObjects::Device D;
 			if (!GetDevice(SerialNumber, D))
 				return false;
+			if (ExpectedPendingUUID != 0 && D.pendingUUID != 0 &&
+				D.pendingUUID != ExpectedPendingUUID) {
+				poco_warning(
+					Logger(),
+					fmt::format("CONFIG-ROLLBACK({}): Skipping rollback for UUID={} because newer "
+								"pendingUUID={} is staged",
+								SerialNumber, ExpectedPendingUUID, D.pendingUUID));
+				return true;
+			}
 			D.pendingConfiguration.clear();
 			D.pendingUUID = 0;
 			D.modified = D.LastConfigurationChange = Utils::Now();
