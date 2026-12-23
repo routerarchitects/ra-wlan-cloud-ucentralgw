@@ -15,14 +15,19 @@
 
 #include "Poco/Data/LOBStream.h"
 #include "Poco/Data/RecordSet.h"
+#include "Poco/Data/Transaction.h"
+#include "Poco/JSON/Parser.h"
 #include "Poco/File.h"
 
 #include "AP_ServerProvider.h"
+#include "CentralConfig.h"
+#include "ConfigurationCache.h"
 #include "CommandManager.h"
 #include "Daemon.h"
 #include "FileUploader.h"
 #include "StorageService.h"
 #include "framework/utils.h"
+#include "framework/ow_constants.h"
 
 namespace OpenWifi {
 
@@ -181,6 +186,265 @@ namespace OpenWifi {
 		ConvertCommandRecord(Command, Record);
 		Insert << ConvertParams(SQL), Poco::Data::Keywords::use(Record);
 		Insert.execute();
+	}
+
+	namespace {
+		constexpr auto PendingConfigurationMatch =
+			" WHERE SerialNumber=? AND COALESCE(pendingConfigurationCmd,'')=? "
+			"AND COALESCE(pendingUUID,0)=? AND COALESCE(pendingConfiguration,'')=?";
+
+		bool QueuedConfigure(const GWObjects::CommandDetails &Command) {
+			return Command.Command == uCentralProtocol::CONFIGURE && Command.Status == "pending" &&
+				   Command.Executed == 0 && Command.Completed == 0;
+		}
+
+		bool MatchesLegacyConfiguration(const GWObjects::CommandDetails &Command,
+										const GWObjects::Device &Device) {
+			try {
+				Poco::JSON::Parser Parser;
+				auto Params = Parser.parse(Command.Details).extract<Poco::JSON::Object::Ptr>();
+				if (!Params || !Params->has(uCentralProtocol::UUID) ||
+					Params->getValue<std::uint64_t>(uCentralProtocol::UUID) != Device.pendingUUID ||
+					!Params->isObject(uCentralProtocol::CONFIG)) {
+					return false;
+				}
+				std::ostringstream StoredConfig, CommandConfig;
+				Poco::JSON::Stringifier::condense(Params->getObject(uCentralProtocol::CONFIG), CommandConfig);
+				Parser.reset();
+				Poco::JSON::Stringifier::condense(Parser.parse(Device.pendingConfiguration), StoredConfig);
+				return StoredConfig.str() == CommandConfig.str();
+			} catch (const Poco::Exception &) {
+				return false;
+			}
+		}
+	}
+
+	bool Storage::QueueConfigureCommand(GWObjects::CommandDetails &Command, const std::string &Configuration,
+										Poco::JSON::Object &Params) {
+		try {
+			auto Session = Pool_->get();
+			Poco::Data::Transaction Transaction(Session);
+			GWObjects::Device Device;
+			if (!GetDevice(Session, Command.SerialNumber, Device)) {
+				return false;
+			}
+
+			Command.Submitted = Utils::Now();
+			Command.Status = to_string(CommandExecutionType::COMMAND_PENDING);
+			auto TargetUUID = std::max({Command.Submitted, Device.UUID + 1, Device.pendingUUID + 1});
+			auto Config = Config::Config(Configuration).to_json();
+			Config->set(uCentralProtocol::UUID, TargetUUID);
+			std::ostringstream Serialized;
+			Poco::JSON::Stringifier::condense(Config, Serialized);
+			auto PendingConfiguration = Serialized.str();
+
+			Params.set(uCentralProtocol::SERIAL, Command.SerialNumber);
+			Params.set(uCentralProtocol::UUID, TargetUUID);
+			Params.set(uCentralProtocol::WHEN, Command.RunAt);
+			Params.set(uCentralProtocol::CONFIG, Config);
+			std::ostringstream Details;
+			Params.stringify(Details);
+			Command.Details = Details.str();
+
+			// Supersede only unsent schedules. A failed replacement rolls back both changes.
+			Poco::Data::Statement Supersede(Session);
+			Supersede << ConvertParams("DELETE FROM CommandList WHERE SerialNumber=? AND Command='configure' "
+									   "AND Status='pending' AND Executed=0 AND Completed=0"),
+				Poco::Data::Keywords::use(Command.SerialNumber);
+			Supersede.execute();
+
+			Poco::Data::Statement Update(Session);
+			auto SQL = std::string("UPDATE Devices SET pendingConfiguration=?, pendingConfigurationCmd=?, "
+								   "pendingUUID=?, modified=?") + PendingConfigurationMatch +
+					   " AND COALESCE(UUID,0)=?";
+			Update << ConvertParams(SQL), Poco::Data::Keywords::use(PendingConfiguration),
+				Poco::Data::Keywords::use(Command.UUID), Poco::Data::Keywords::use(TargetUUID),
+				Poco::Data::Keywords::use(Command.Submitted), Poco::Data::Keywords::use(Device.SerialNumber),
+				Poco::Data::Keywords::use(Device.pendingConfigurationCmd), Poco::Data::Keywords::use(Device.pendingUUID),
+				Poco::Data::Keywords::use(Device.pendingConfiguration), Poco::Data::Keywords::use(Device.UUID);
+			if (Update.execute() != 1) {
+				return false;
+			}
+			InsertCommandRecord(Session, Command);
+			Transaction.commit();
+			SetCurrentConfigurationID(Command.SerialNumber, 0);
+			return true;
+		} catch (const Poco::Exception &E) {
+			Logger().log(E);
+			return false;
+		}
+	}
+
+	bool Storage::StartConfigureDispatch(std::string &CommandUUID) {
+		try {
+			auto Session = Pool_->get();
+			Poco::Data::Transaction Transaction(Session);
+			auto Now = Utils::Now();
+			GWObjects::CommandDetails Command;
+			GWObjects::Device Device;
+			if (!ReadCommandRecord(Session, CommandUUID, Command, true) || !QueuedConfigure(Command) ||
+				Command.RunAt > Now || !GetDevice(Session, Command.SerialNumber, Device)) {
+				return false;
+			}
+			if (Device.pendingConfigurationCmd.empty() && !Device.pendingConfiguration.empty()) {
+				if (!MatchesLegacyConfiguration(Command, Device)) {
+					return false;
+				}
+				Poco::Data::Statement Adopt(Session);
+				Adopt << ConvertParams(std::string("UPDATE Devices SET pendingConfigurationCmd=?") + PendingConfigurationMatch),
+					Poco::Data::Keywords::use(CommandUUID), Poco::Data::Keywords::use(Device.SerialNumber),
+					Poco::Data::Keywords::use(Device.pendingConfigurationCmd), Poco::Data::Keywords::use(Device.pendingUUID),
+					Poco::Data::Keywords::use(Device.pendingConfiguration);
+				if (Adopt.execute() != 1) {
+					return false;
+				}
+			}
+
+			// Keep the attempt timestamp even if the send outcome is unknown.
+			Poco::Data::Statement Claim(Session);
+			Claim << ConvertParams(
+				"UPDATE CommandList SET Status='executing', Executed=? WHERE UUID=? AND Command='configure' "
+				"AND Status='pending' AND Executed=0 AND Completed=0 AND RunAt<=? "
+				"AND EXISTS (SELECT 1 FROM Devices WHERE Devices.SerialNumber=CommandList.SerialNumber "
+				"AND COALESCE(pendingConfigurationCmd,'') IN ('', CommandList.UUID))"),
+				Poco::Data::Keywords::use(Now), Poco::Data::Keywords::use(CommandUUID), Poco::Data::Keywords::use(Now);
+			if (Claim.execute() != 1) {
+				return false;
+			}
+			Transaction.commit();
+			return true;
+		} catch (const Poco::Exception &E) {
+			Logger().log(E);
+			return false;
+		}
+	}
+
+	void Storage::MarkConfigureSent(std::string &CommandUUID) {
+		try {
+			auto Session = Pool_->get();
+			Session << ConvertParams("UPDATE CommandList SET Status='executed' WHERE UUID=? AND Status='executing'"),
+				Poco::Data::Keywords::use(CommandUUID), Poco::Data::Keywords::now;
+		} catch (const Poco::Exception &E) {
+			Logger().log(E);
+		}
+	}
+
+	bool Storage::FinishPendingConfiguration(Poco::Data::Session &Session, GWObjects::Device &Device, bool Applied) {
+		auto Now = Utils::Now();
+		Poco::Data::Statement Update(Session);
+		std::string SQL = "UPDATE Devices SET pendingConfiguration='', pendingConfigurationCmd='', pendingUUID=0, modified=?";
+		if (Applied) {
+			SQL += ", Configuration=?, UUID=?, LastConfigurationChange=?";
+		}
+		Update << ConvertParams(SQL + PendingConfigurationMatch), Poco::Data::Keywords::use(Now);
+		if (Applied) {
+			Update, Poco::Data::Keywords::use(Device.pendingConfiguration),
+				Poco::Data::Keywords::use(Device.pendingUUID), Poco::Data::Keywords::use(Now);
+		}
+		Update, Poco::Data::Keywords::use(Device.SerialNumber), Poco::Data::Keywords::use(Device.pendingConfigurationCmd),
+			Poco::Data::Keywords::use(Device.pendingUUID), Poco::Data::Keywords::use(Device.pendingConfiguration);
+		if (Update.execute() != 1) {
+			return false;
+		}
+		if (Applied) {
+			Device.UUID = Device.pendingUUID;
+			Device.Configuration = Device.pendingConfiguration;
+		}
+		Device.pendingUUID = 0;
+		Device.pendingConfiguration.clear();
+		Device.pendingConfigurationCmd.clear();
+		return true;
+	}
+
+	void Storage::ResolveConfigureAcknowledgement(const std::string &SerialNumber, const std::string &CommandUUID,
+												  std::uint64_t TargetUUID, bool Applied, bool ReportedSerial) {
+		try {
+			auto Session = Pool_->get();
+			Poco::Data::Transaction Transaction(Session);
+			GWObjects::Device Device;
+			if (!GetDevice(Session, SerialNumber, Device) || (TargetUUID && Device.pendingUUID != TargetUUID)) {
+				return;
+			}
+			if (Device.pendingConfigurationCmd.empty() && Device.pendingConfiguration.empty()) {
+				if (ReportedSerial && TargetUUID && ClearPendingAutomaticConfiguration(Session, Device)) {
+					Transaction.commit();
+					SetCurrentConfigurationID(SerialNumber, Device.UUID);
+				}
+				return;
+			}
+			if (Device.pendingConfigurationCmd == CommandUUID && !Device.pendingConfiguration.empty() &&
+				FinishPendingConfiguration(Session, Device, Applied)) {
+				Transaction.commit();
+				SetCurrentConfigurationID(SerialNumber, Device.UUID);
+			}
+		} catch (const Poco::Exception &E) {
+			Logger().log(E);
+		}
+	}
+
+	bool Storage::ReconcilePendingConfiguration(Poco::Data::Session &Session, GWObjects::Device &Device,
+												std::uint64_t ReportedUUID, std::uint64_t Timeout) {
+		GWObjects::CommandDetails Owner;
+		bool Found = false;
+		if (!Device.pendingConfigurationCmd.empty()) {
+			Found = ReadCommandRecord(Session, Device.pendingConfigurationCmd, Owner);
+			if (Found && (Owner.SerialNumber != Device.SerialNumber || Owner.Command != uCentralProtocol::CONFIGURE)) {
+				return false;
+			}
+		} else {
+			// Older records predate the owner UUID. Correlate them by device and configuration before cleanup.
+			Poco::Data::Statement Select(Session);
+			CommandDetailsRecordList Records;
+			Select << ConvertParams("SELECT " + DB_Command_SelectFields +
+									" FROM CommandList WHERE SerialNumber=? AND Command='configure' "
+									"ORDER BY Submitted DESC, UUID DESC"),
+				Poco::Data::Keywords::into(Records), Poco::Data::Keywords::use(Device.SerialNumber);
+			Select.execute();
+			for (const auto &Record : Records) {
+				ConvertCommandRecord(Record, Owner);
+				if (MatchesLegacyConfiguration(Owner, Device)) {
+					Found = true;
+					break;
+				}
+			}
+		}
+
+		if (Found && QueuedConfigure(Owner)) {
+			return false;
+		}
+		if (Found && !Device.pendingConfigurationCmd.empty() && Owner.Status == "expired" && Owner.Executed == 0) {
+			return FinishPendingConfiguration(Session, Device, false);
+		}
+		if (ReportedUUID == Device.pendingUUID && ReportedUUID != Device.UUID &&
+			!Device.pendingConfiguration.empty()) {
+			return FinishPendingConfiguration(Session, Device, true);
+		}
+
+		const auto Now = Utils::Now();
+		if (Found && (Owner.Executed != 0 || !Device.pendingConfigurationCmd.empty())) {
+			const auto Since = std::max(Owner.Executed, Owner.Submitted);
+			return Since <= Now && Now - Since >= Timeout && FinishPendingConfiguration(Session, Device, false);
+		}
+
+		// Missing history is ambiguous. Persist the start of one recovery window, across reconnects and restarts.
+		Owner = {};
+		Owner.UUID = Device.pendingConfigurationCmd.empty() ? MicroServiceCreateUUID() : Device.pendingConfigurationCmd;
+		Owner.SerialNumber = Device.SerialNumber;
+		Owner.Command = uCentralProtocol::CONFIGURE;
+		Owner.SubmittedBy = uCentralProtocol::SUBMITTED_BY_SYSTEM;
+		Owner.Status = to_string(CommandExecutionType::COMMAND_EXECUTING);
+		Owner.Submitted = Owner.Executed = Now;
+		Owner.ErrorText = "Waiting for a device report after configuration history was lost";
+		Poco::Data::Statement Update(Session);
+		Update << ConvertParams(std::string("UPDATE Devices SET pendingConfigurationCmd=?") + PendingConfigurationMatch),
+			Poco::Data::Keywords::use(Owner.UUID), Poco::Data::Keywords::use(Device.SerialNumber),
+			Poco::Data::Keywords::use(Device.pendingConfigurationCmd), Poco::Data::Keywords::use(Device.pendingUUID),
+			Poco::Data::Keywords::use(Device.pendingConfiguration);
+		// A known owner already has the desired identifier. Avoid a no-op update on MySQL.
+		if ((Owner.UUID == Device.pendingConfigurationCmd && dbType_ == mysql) || Update.execute() == 1) {
+			InsertCommandRecord(Session, Owner);
+		}
+		return false;
 	}
 
 	bool Storage::SaveAutomaticConfigure(Poco::Data::Session &Session, GWObjects::Device &Expected,
@@ -435,18 +699,30 @@ namespace OpenWifi {
 	void Storage::RemovedExpiredCommands() {
 		try {
 			Poco::Data::Session Sess = Pool_->get();
-			Sess.begin();
+			Poco::Data::Transaction Transaction(Sess);
 			Poco::Data::Statement Update(Sess);
 
 			auto Now = Utils::Now(), Window = Now - CommandManager()->CommandTimeout();
 			auto Status = to_string(Storage::CommandExecutionType::COMMAND_EXPIRED);
 
-			std::string St{
-				"UPDATE CommandList SET Executed=?, Status=? WHERE submitted<? and executed=0"};
+			Poco::Data::Statement ExpireConfigure(Sess);
+			ExpireConfigure << ConvertParams("UPDATE CommandList SET Status='expired', Completed=? "
+											 "WHERE Command='configure' AND Status='pending' AND Submitted<? "
+											 "AND Executed=0 AND Completed=0"),
+				Poco::Data::Keywords::use(Now), Poco::Data::Keywords::use(Window);
+			if (ExpireConfigure.execute() > 0) {
+				Sess << ConvertParams("UPDATE Devices SET pendingConfiguration='', pendingConfigurationCmd='', "
+									  "pendingUUID=0, modified=? WHERE EXISTS (SELECT 1 FROM CommandList "
+									  "WHERE Command='configure' AND Status='expired' AND Executed=0 AND Completed=? "
+									  "AND UUID=Devices.pendingConfigurationCmd AND SerialNumber=Devices.SerialNumber)"),
+					Poco::Data::Keywords::use(Now), Poco::Data::Keywords::use(Now), Poco::Data::Keywords::now;
+			}
+			std::string St{"UPDATE CommandList SET Executed=?, Status=? WHERE submitted<? and executed=0 "
+						   "AND Command<>'configure'"};
 			Update << ConvertParams(St), Poco::Data::Keywords::use(Now),
 				Poco::Data::Keywords::use(Status), Poco::Data::Keywords::use(Window);
 			Update.execute();
-			Sess.commit();
+			Transaction.commit();
 		} catch (const Poco::Exception &E) {
 			Logger().log(E);
 		}
@@ -475,16 +751,20 @@ namespace OpenWifi {
 	void Storage::RemoveTimedOutCommands() {
 		try {
 			Poco::Data::Session Sess = Pool_->get();
-			Sess.begin();
+			Poco::Data::Transaction Transaction(Sess);
 			Poco::Data::Statement Update(Sess);
 
 			auto Now = Utils::Now(), Window = Now - CommandManager()->CommandTimeout();
+			Sess << ConvertParams("UPDATE CommandList SET Status='timedout', Completed=? "
+								  "WHERE Command='configure' AND Status IN ('executing','executed') "
+								  "AND Executed>0 AND Executed<? AND Completed=0"),
+				Poco::Data::Keywords::use(Now), Poco::Data::Keywords::use(Window), Poco::Data::Keywords::now;
 			std::string St{"UPDATE CommandList SET Executed=?, Status='timedout' WHERE Submitted<? "
-						   "and completed=0"};
+						   "and completed=0 AND Command<>'configure'"};
 			Update << ConvertParams(St), Poco::Data::Keywords::use(Now),
 				Poco::Data::Keywords::use(Window);
 			Update.execute();
-			Sess.commit();
+			Transaction.commit();
 		} catch (const Poco::Exception &E) {
 			Logger().log(E);
 		}
@@ -498,7 +778,7 @@ namespace OpenWifi {
 
 			auto Now = Utils::Now();
 			auto Status = to_string(Storage::CommandExecutionType::COMMAND_TIMEDOUT);
-			std::string St{"UPDATE CommandList SET Executed=?, Status=? WHERE UUID=?"};
+			std::string St{"UPDATE CommandList SET Executed=CASE WHEN Command='configure' THEN Executed ELSE ? END, Status=? WHERE UUID=?"};
 
 			Update << ConvertParams(St), Poco::Data::Keywords::use(Now),
 				Poco::Data::Keywords::use(Status), Poco::Data::Keywords::use(CommandUUID);
@@ -511,32 +791,49 @@ namespace OpenWifi {
 		return false;
 	}
 
+	bool Storage::ReadCommandRecord(Poco::Data::Session &Session, const std::string &UUID,
+									GWObjects::CommandDetails &Command, bool LockRow) {
+		Poco::Data::Statement Select(Session);
+		auto Key = UUID;
+		std::string SQL = "SELECT " + DB_Command_SelectFields + " FROM CommandList WHERE UUID=?";
+		if (LockRow && dbType_ != sqlite) {
+			SQL += " FOR UPDATE";
+		}
+		CommandDetailsRecordTuple Record;
+		Select << ConvertParams(SQL), Poco::Data::Keywords::into(Record), Poco::Data::Keywords::use(Key);
+		Select.execute();
+		if (Select.rowsExtracted() == 0) {
+			return false;
+		}
+		ConvertCommandRecord(Record, Command);
+		return true;
+	}
+
 	bool Storage::GetCommand(const std::string &UUID, GWObjects::CommandDetails &Command) {
-
 		try {
-			Poco::Data::Session Sess = Pool_->get();
-			Poco::Data::Statement Select(Sess);
-
-			std::string St{"SELECT " + DB_Command_SelectFields + " FROM CommandList WHERE UUID=?"};
-			auto tmp_uuid = UUID;
-			CommandDetailsRecordTuple R;
-			Select << ConvertParams(St), Poco::Data::Keywords::into(R),
-				Poco::Data::Keywords::use(tmp_uuid);
-			Select.execute();
-			if (Select.rowsExtracted() == 0)
-				return false;
-			ConvertCommandRecord(R, Command);
-			return true;
+			auto Session = Pool_->get();
+			return ReadCommandRecord(Session, UUID, Command);
 		} catch (const Poco::Exception &E) {
 			Logger().log(E);
+			return false;
 		}
-		return false;
 	}
 
 	bool Storage::DeleteCommand(std::string &UUID) {
 		try {
-			Poco::Data::Session Sess = Pool_->get();
-			Sess.begin();
+			auto Sess = Pool_->get();
+			Poco::Data::Transaction Transaction(Sess);
+			GWObjects::CommandDetails Command;
+			if (!ReadCommandRecord(Sess, UUID, Command, true)) {
+				return false;
+			}
+			if (QueuedConfigure(Command)) {
+				auto Now = Utils::Now();
+				Sess << ConvertParams("UPDATE Devices SET pendingConfiguration='', pendingConfigurationCmd='', "
+									  "pendingUUID=0, modified=? WHERE SerialNumber=? AND pendingConfigurationCmd=?"),
+					Poco::Data::Keywords::use(Now), Poco::Data::Keywords::use(Command.SerialNumber),
+					Poco::Data::Keywords::use(UUID), Poco::Data::Keywords::now;
+			}
 			Poco::Data::Statement Delete(Sess);
 
 			std::string St{"DELETE FROM CommandList WHERE UUID=?"};
@@ -547,7 +844,7 @@ namespace OpenWifi {
 			St = "DELETE FROM FileUploads WHERE UUID=?";
 			Delete << ConvertParams(St), Poco::Data::Keywords::use(UUID);
 			Delete.execute();
-			Sess.commit();
+			Transaction.commit();
 			return true;
 		} catch (const Poco::Exception &E) {
 			Logger().log(E);
@@ -593,7 +890,7 @@ namespace OpenWifi {
 			auto Now = Utils::Now();
 			std::string St{"SELECT " + DB_Command_SelectFields +
 						   " FROM CommandList "
-						   " WHERE ((RunAt<=?) And (Executed=0) And (LastTry=0 or (" +
+						   " WHERE ((RunAt<=?) And (Executed=0) And (Command<>'configure' OR Status='pending') And (LastTry=0 or (" +
 						   std::to_string(Now) + "-LastTry)>" +
 						   std::to_string(CommandManager()->CommandRetry()) +
 						   ")) ORDER BY Submitted ASC "};

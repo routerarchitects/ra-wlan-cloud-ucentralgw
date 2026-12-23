@@ -139,6 +139,16 @@ namespace OpenWifi {
 		bool SetPendingDeviceConfiguration(std::string &SerialNumber, std::string &Configuration,
 										   uint64_t &NewUUID);
 
+		bool QueueConfigureCommand(GWObjects::CommandDetails &Command, const std::string &Configuration,
+								   Poco::JSON::Object &Params);
+		bool StartConfigureDispatch(std::string &CommandUUID);
+		void MarkConfigureSent(std::string &CommandUUID);
+		void ResolveConfigureAcknowledgement(const std::string &SerialNumber, const std::string &CommandUUID,
+											std::uint64_t TargetUUID, bool Applied, bool ReportedSerial);
+		// Runs inside the automatic reconciliation transaction. Returns true when dispatch may proceed.
+		bool ReconcilePendingConfiguration(Poco::Data::Session &Session, GWObjects::Device &Device,
+										   std::uint64_t ReportedUUID, std::uint64_t Timeout);
+
 		bool RollbackDeviceConfigurationChange(std::string &SerialNumber);
 		bool CompleteDeviceConfigurationChange(Poco::Data::Session &Session,
 											   std::string &SerialNumber);
@@ -332,6 +342,10 @@ namespace OpenWifi {
 		inline Poco::Data::Session StartSession() { return Pool_->get(); }
 
 	  private:
+		bool ReadCommandRecord(Poco::Data::Session &Session, const std::string &UUID,
+							   GWObjects::CommandDetails &Command, bool LockRow = false);
+		bool FinishPendingConfiguration(Poco::Data::Session &Session, GWObjects::Device &Device, bool Applied);
+
 		void InsertCommandRecord(Poco::Data::Session &Session, const GWObjects::CommandDetails &Command);
 		bool UpdateAutomaticConfiguration(Poco::Data::Session &Session, GWObjects::Device &Expected,
 										  std::uint64_t TargetUUID, std::string &Configuration,

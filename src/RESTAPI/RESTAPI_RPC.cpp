@@ -82,7 +82,12 @@ namespace OpenWifi::RESTAPI_RPC {
 						  [[maybe_unused]] Poco::Net::HTTPServerResponse &Response,
 						  RESTAPIHandler *Handler, OpenWifi::Storage::CommandExecutionType Status,
 						  Poco::Logger &Logger, DispatchPolicy Policy) {
-		const bool Persisted = StorageService()->AddCommand(
+		// Configure is staged before dispatch. The correlated RPC reply owns its terminal history.
+		const bool Configure = Cmd.Command == uCentralProtocol::CONFIGURE;
+		if (Configure) {
+			Cmd.Status = StorageService()->to_string(Status);
+		}
+		const bool Persisted = Configure || StorageService()->AddCommand(
 			Cmd.SerialNumber, Cmd, Status, Policy == DispatchPolicy::OnlineOnly);
 		if (!Persisted) {
 			Logger.error(fmt::format("{}: Failed to persist {} command status in storage.",
@@ -134,7 +139,9 @@ namespace OpenWifi::RESTAPI_RPC {
 
 		Logger.information(fmt::format("{},{}: New {} command. User={} Serial={} Details={}. ", Cmd.UUID,
 									   RPCID, Cmd.Command, Cmd.SubmittedBy, Cmd.SerialNumber, Cmd.Details));
-		Cmd.Submitted = Utils::Now();
+		if (Command != APCommands::Commands::configure) {
+			Cmd.Submitted = Utils::Now();
+		}
 		Cmd.Executed = 0;
 		const bool OnlineOnly = Policy == DispatchPolicy::OnlineOnly;
 
@@ -161,6 +168,10 @@ namespace OpenWifi::RESTAPI_RPC {
 									Storage::CommandExecutionType::COMMAND_FAILED, Logger);
 		}
 
+		if (Command == APCommands::Commands::configure && !StorageService()->StartConfigureDispatch(Cmd.UUID)) {
+			return Handler->ReturnStatus(Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR);
+		}
+
 		bool Sent;
 		std::chrono::time_point<std::chrono::high_resolution_clock> rpc_submitted =
 			std::chrono::high_resolution_clock::now();
@@ -185,6 +196,10 @@ namespace OpenWifi::RESTAPI_RPC {
 				Cmd.UUID, RPCID));
 			return SetCommandStatus(Cmd, Request, Response, Handler,
 									Storage::CommandExecutionType::COMMAND_FAILED, Logger);
+		}
+
+		if (Command == APCommands::Commands::configure) {
+			StorageService()->MarkConfigureSent(Cmd.UUID);
 		}
 
 		Cmd.Executed = Utils::Now();
@@ -303,8 +318,9 @@ namespace OpenWifi::RESTAPI_RPC {
 			}
 
 			//	Add the completed command to the database...
-			StorageService()->AddCommand(Cmd.SerialNumber, Cmd,
-										 Storage::CommandExecutionType::COMMAND_COMPLETED);
+			if (Command != APCommands::Commands::configure) {
+				StorageService()->AddCommand(Cmd.SerialNumber, Cmd, Storage::CommandExecutionType::COMMAND_COMPLETED);
+			}
 
 			if (ObjectToReturn && Handler) {
 				Handler->ReturnObject(*ObjectToReturn);

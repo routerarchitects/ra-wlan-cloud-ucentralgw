@@ -376,7 +376,7 @@ namespace OpenWifi {
 		try {
 
 			GWObjects::Device D;
-			if (!GetDevice(SerialNumber, D))
+			if (!GetDevice(SerialNumber, D) || !D.pendingConfigurationCmd.empty())
 				return false;
 
 			if(!D.pendingConfiguration.empty()) {
@@ -397,19 +397,22 @@ namespace OpenWifi {
 			}
 
 			D.modified = D.LastConfigurationChange = Utils::Now();
-			SetCurrentConfigurationID(Utils::SerialNumberToInt(SerialNumber), D.UUID);
 
 			Session.begin();
 			Poco::Data::Statement Update(Session);
 
 			DeviceRecordTuple R;
 			ConvertDeviceRecord(D, R);
-			const auto St2 = fmt::format(DeviceUpdateSQL, SqlMaxFunction(dbType_));
+			const auto St2 = fmt::format(DeviceUpdateSQL, SqlMaxFunction(dbType_)) +
+				" AND COALESCE(pendingConfigurationCmd,'')=''";
 			Update << ConvertParams(St2), Poco::Data::Keywords::use(R),
 				Poco::Data::Keywords::use(SerialNumber);
-			Update.execute();
+			const auto Updated = Update.execute();
 			Session.commit();
-			return true;
+			if (Updated) {
+				SetCurrentConfigurationID(Utils::SerialNumberToInt(SerialNumber), D.UUID);
+			}
+			return Updated > 0;
 		} catch (const Poco::Exception &E) {
 			Logger().log(E);
 		}

@@ -78,6 +78,7 @@ namespace OpenWifi {
 			APCommands::Commands Command;
 			std::string UUID;
 			std::uint64_t State = 1;
+			std::uint64_t ConfigurationUUID = 0;
 			std::chrono::time_point<std::chrono::high_resolution_clock> submitted =
 				std::chrono::high_resolution_clock::now();
 			std::shared_ptr<promise_type_t> rpc_entry;

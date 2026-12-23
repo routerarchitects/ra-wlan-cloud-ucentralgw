@@ -927,28 +927,16 @@ namespace OpenWifi {
 				return BadRequest(RESTAPI::Errors::ConfigBlockInvalid, Error);
 			}
 
-			auto When = GetWhen(Obj);
-			uint64_t NewUUID=0;
-			if (StorageService()->SetPendingDeviceConfiguration(SerialNumber_, Configuration,
-															NewUUID)) {
-				GWObjects::CommandDetails Cmd;
+			GWObjects::CommandDetails Cmd;
+			Cmd.SerialNumber = SerialNumber_;
+			Cmd.UUID = CMD_UUID;
+			Cmd.SubmittedBy = Requester();
+			Cmd.Command = uCentralProtocol::CONFIGURE;
+			Cmd.RunAt = GetWhen(Obj);
 
-				Cmd.SerialNumber = SerialNumber_;
-				Cmd.UUID = CMD_UUID;
-				Cmd.SubmittedBy = Requester();
-				Cmd.Command = uCentralProtocol::CONFIGURE;
-				Cmd.RunAt = When;
-
-				Config::Config Cfg(Configuration);
-
-				Poco::JSON::Object Params;
-				Params.set(uCentralProtocol::SERIAL, SerialNumber_);
-				Params.set(uCentralProtocol::UUID, NewUUID);
-				Params.set(uCentralProtocol::WHEN, When);
-				Params.set(uCentralProtocol::CONFIG, Cfg.to_json());
-				std::stringstream ParamStream;
-				Params.stringify(ParamStream);
-				Cmd.Details = ParamStream.str();
+			Poco::JSON::Object Params;
+			if (StorageService()->QueueConfigureCommand(Cmd, Configuration, Params)) {
+				const auto &ParamStream = Cmd.Details;
 
 				// retrieve capabilities and encode/compress parameters, if required
 				Poco::JSON::Object ConfigParams = Params;
@@ -962,8 +950,8 @@ namespace OpenWifi {
 						// compressed command capability present and it is set, compress parameters
 						Poco::JSON::Object CompressedParams;
 						std::string CompressedBase64Data;
-						std::uint64_t UncompressedDataLen = ParamStream.str().length();
-						if (Utils::CompressAndEncodeBase64(ParamStream.str(), CompressedBase64Data)) {
+						std::uint64_t UncompressedDataLen = ParamStream.length();
+						if (Utils::CompressAndEncodeBase64(ParamStream, CompressedBase64Data)) {
 							// set compressed, base 64 encoded data and length of uncompressed data
 							CompressedParams.set(uCentralProtocol::COMPRESS_64, CompressedBase64Data);
 							CompressedParams.set(uCentralProtocol::COMPRESS_SZ, UncompressedDataLen);
@@ -973,24 +961,11 @@ namespace OpenWifi {
 				}
 
 
-				// AP_WS_Server()->SetPendingUUID(SerialNumber_, NewUUID);
-				RESTAPI_RPC::WaitForCommand(CMD_RPC, APCommands::Commands::configure, true,
-												   Cmd, ConfigParams, *Request, *Response, timeout,
-												   nullptr, this, Logger_);
-
-				if(!Cmd.Executed) {
-					return;
-				}
-
-				if(Cmd.ErrorCode==2) {
-					StorageService()->RollbackDeviceConfigurationChange(SerialNumber_);
-				} else {
-					StorageService()->CompleteDeviceConfigurationChange(SerialNumber_);
-				}
-
-				return;
+				return RESTAPI_RPC::WaitForCommand(CMD_RPC, APCommands::Commands::configure, true,
+												  Cmd, ConfigParams, *Request, *Response, timeout,
+												  nullptr, this, Logger_);
 			}
-			return BadRequest(RESTAPI::Errors::RecordNotUpdated);
+			return InternalError(RESTAPI::Errors::RecordNotUpdated);
 		}
 		BadRequest(RESTAPI::Errors::MissingOrInvalidParameters);
 	}

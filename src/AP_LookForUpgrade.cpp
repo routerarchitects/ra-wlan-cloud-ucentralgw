@@ -39,7 +39,7 @@ namespace OpenWifi {
 		}
 
 		const auto CachedUUID = GetCurrentConfigurationID(SerialNumberInt_);
-		if (CachedUUID && (CachedUUID == UUID || CachedUUID == State_.PendingUUID)) {
+		if (!PendingConfigurationCheck_ && CachedUUID && (CachedUUID == UUID || CachedUUID == State_.PendingUUID)) {
 			State_.PendingUUID = 0;
 			return false;
 		}
@@ -50,7 +50,8 @@ namespace OpenWifi {
 			return false;
 		}
 
-		if (UUID == State_.PendingUUID) {
+		PendingConfigurationCheck_ = HasPendingConfiguration(Device);
+		if (UUID == State_.PendingUUID && !PendingConfigurationCheck_) {
 			if (Device.pendingUUID == UUID) {
 				Storage->CompleteDeviceConfigurationChange(Session, SerialNumber_);
 			}
@@ -68,11 +69,8 @@ namespace OpenWifi {
 		if (!CanReconcileConfiguration(Device)) {
 			return false;
 		}
-		if (ConfigurationUUID(Device) == UUID) {
+		if (!HasPendingConfiguration(Device) && ConfigurationUUID(Device) == UUID) {
 			ClearMatchingConfiguration();
-			return false;
-		}
-		if (HasPendingConfiguration(Device)) {
 			return false;
 		}
 
@@ -91,14 +89,20 @@ namespace OpenWifi {
 		std::uint64_t TargetUUID;
 		try {
 			Poco::Data::Transaction Transaction(Session);
-			if (!Storage->GetDevice(Session, SerialNumber_, Device) ||
-				!CanReconcileConfiguration(Device) || HasPendingConfiguration(Device)) {
+			if (!Storage->GetDevice(Session, SerialNumber_, Device) || !CanReconcileConfiguration(Device)) {
+				return false;
+			}
+			PendingConfigurationCheck_ = HasPendingConfiguration(Device);
+			if (PendingConfigurationCheck_ &&
+				!Storage->ReconcilePendingConfiguration(Session, Device, UUID, CommandManager()->CommandTimeout())) {
+				Transaction.commit();
 				return false;
 			}
 
 			const auto CurrentUUID = ConfigurationUUID(Device);
 			if (CurrentUUID == UUID) {
 				Transaction.commit();
+				PendingConfigurationCheck_ = false;
 				ClearMatchingConfiguration();
 				return false;
 			}
@@ -133,6 +137,7 @@ namespace OpenWifi {
 
 		poco_information(Logger_, fmt::format("CFG-UPGRADE({}): Current ID: {}, newer configuration {}.",
 											   CId_, UUID, TargetUUID));
+		PendingConfigurationCheck_ = false;
 		State_.PendingUUID = TargetUUID;
 		bool Sent;
 		CommandManager()->PostCommand(CommandManager()->Next_RPC_ID(), APCommands::Commands::configure,

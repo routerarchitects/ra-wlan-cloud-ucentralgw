@@ -73,7 +73,7 @@ namespace OpenWifi {
 								} else if (RPC->second.Command == APCommands::Commands::telemetry) {
 									CompleteTelemetryCommand(RPC->second, Payload,
 															 rpc_execution_time);
-								} else if (RPC->second.Command == APCommands::Commands::configure && RPC->second.rpc_entry==nullptr) {
+								} else if (RPC->second.Command == APCommands::Commands::configure) {
 									CompleteConfigureCommand(RPC->second, Payload,
 															 rpc_execution_time);
 								} else {
@@ -120,39 +120,29 @@ namespace OpenWifi {
 	}
 
 	bool CommandManager::CompleteConfigureCommand(
-		CommandInfo &Command, [[maybe_unused]] const Poco::JSON::Object::Ptr &Payload,
+		CommandInfo &Command, const Poco::JSON::Object::Ptr &Payload,
 		std::chrono::duration<double, std::milli> rpc_execution_time) {
-		std::shared_ptr<promise_type_t> TmpRpcEntry;
-
-		if (Command.rpc_entry) {
-			TmpRpcEntry = Command.rpc_entry;
-		}
-
-		StorageService()->CommandCompleted(Command.UUID, Payload, rpc_execution_time, true);
-
-		if (Payload->has("result")) {
-			auto Result = Payload->getObject("result");
-			if (Result->has("status") && Result->has("serial")) {
-				auto Status = Result->getObject("status");
-				auto SerialNumber = Result->get("serial").toString();
-				std::uint64_t Error = Status->get("error");
-				if (Error == 2) {
-					StorageService()->RollbackDeviceConfigurationChange(SerialNumber);
-				} else {
-					StorageService()->CompleteDeviceConfigurationChange(SerialNumber);
+		auto Reply = Command.rpc_entry;
+		if (Payload->isObject(uCentralProtocol::RESULT)) {
+			auto Result = Payload->getObject(uCentralProtocol::RESULT);
+			if (Result->isObject(uCentralProtocol::STATUS)) {
+				auto Status = Result->getObject(uCentralProtocol::STATUS);
+				if (Status->has(uCentralProtocol::ERROR)) {
+					const auto Error = Status->get(uCentralProtocol::ERROR);
+					if (Error.isInteger() && !Error.isBoolean()) {
+						StorageService()->CommandCompleted(Command.UUID, Payload, rpc_execution_time, true);
+						StorageService()->ResolveConfigureAcknowledgement(
+							Utils::IntToSerialNumber(Command.SerialNumber), Command.UUID, Command.ConfigurationUUID,
+							Error.toString() == "0", Result->has(uCentralProtocol::SERIAL));
+					}
 				}
 			}
-		} else {
-		}
-		Command.State = 0;
-
-		if (Command.rpc_entry) {
-			TmpRpcEntry = Command.rpc_entry;
 		}
 
 		OutStandingRequests_.erase(Command.Id);
-		if (TmpRpcEntry != nullptr)
-			TmpRpcEntry->set_value(Payload);
+		if (Reply) {
+			Reply->set_value(Payload);
+		}
 		return true;
 	}
 
@@ -396,7 +386,9 @@ namespace OpenWifi {
 								poco_information(
 									MyLogger, fmt::format("{}: Serial={} Command={} has expired.",
 														  Cmd.UUID, Cmd.SerialNumber, Cmd.Command));
-								StorageService()->SetCommandTimedOut(Cmd.UUID);
+								if (Cmd.Command != uCentralProtocol::CONFIGURE) {
+									StorageService()->SetCommandTimedOut(Cmd.UUID);
+								}
 								continue;
 							}
 
@@ -425,7 +417,7 @@ namespace OpenWifi {
 												APCommands::to_string(ExecutingCommand)));
 								continue;
 							}
-							if (Command == APCommands::Commands::upgrade) {
+							if (Command == APCommands::Commands::upgrade || Command == APCommands::Commands::configure) {
 								// The scheduler's batch may predate cancellation or another dispatch.
 								GWObjects::CommandDetails Current;
 								if (!StorageService()->GetCommand(Cmd.UUID, Current) || Current.Executed ||
@@ -442,6 +434,16 @@ namespace OpenWifi {
 								fmt::format("{}: Serial={} Command={} Preparing execution.",
 											Cmd.UUID, Cmd.SerialNumber, Cmd.Command));
 							auto Params = P.parse(Cmd.Details).extract<Poco::JSON::Object::Ptr>();
+							if (Command == APCommands::Commands::configure) {
+								if (StorageService()->StartConfigureDispatch(Cmd.UUID)) {
+									PostCommandDisk(Next_RPC_ID(), Command, Cmd.SerialNumber, Cmd.Command,
+													*Params, Cmd.UUID, Sent);
+									if (Sent) {
+										StorageService()->MarkConfigureSent(Cmd.UUID);
+									}
+								}
+								continue;
+							}
 							PostCommandDisk(Next_RPC_ID(), Command, Cmd.SerialNumber, Cmd.Command,
 											*Params, Cmd.UUID, Sent);
 							if (Sent) {
@@ -505,6 +507,9 @@ namespace OpenWifi {
 		CInfo.Command = Command;
 		CInfo.Deferred = Deferred;
 		CInfo.UUID = UUID;
+		if (Command == APCommands::Commands::configure && Params.has(uCentralProtocol::UUID)) {
+			CInfo.ConfigurationUUID = Params.getValue<std::uint64_t>(uCentralProtocol::UUID);
+		}
 		if (Command == APCommands::Commands::script && Deferred) {
 			CInfo.State = 2;
 		} else {

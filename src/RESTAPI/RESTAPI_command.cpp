@@ -41,6 +41,19 @@ namespace OpenWifi {
 			return NotFound();
 		}
 
+		if (C.Command == uCentralProtocol::CONFIGURE) {
+			std::string BusyUUID;
+			auto BusyCommand = APCommands::Commands::unknown;
+			auto Reservation = CommandManager()->ReserveCommand(
+				C.SerialNumber, CommandUUID, APCommands::Commands::configure, BusyUUID, BusyCommand);
+			if (!Reservation) {
+				return BadRequest(RESTAPI::Errors::DeviceIsAlreadyBusy);
+			}
+			if (StorageService()->DeleteCommand(CommandUUID)) {
+				return OK();
+			}
+			return InternalError(RESTAPI::Errors::NoRecordsDeleted);
+		}
 		CommandManager()->RemoveCommand(CommandUUID);
 		if (StorageService()->DeleteCommand(CommandUUID)) {
 			return OK();

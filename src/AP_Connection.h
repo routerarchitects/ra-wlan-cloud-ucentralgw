@@ -149,6 +149,7 @@ namespace OpenWifi {
 		std::atomic_uint64_t TelemetryInterval_ = 0;
 		std::atomic_uint64_t TelemetryWebSocketPackets_ = 0;
 		std::atomic_uint64_t TelemetryKafkaPackets_ = 0;
+		bool PendingConfigurationCheck_ = true;
 		GWObjects::ConnectionState State_;
 		Utils::CompressedString RawLastStats_;
 		GWObjects::HealthCheck RawLastHealthcheck_;

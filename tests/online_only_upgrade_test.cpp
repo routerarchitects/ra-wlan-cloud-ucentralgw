@@ -32,6 +32,7 @@
 #include "CommandManager.h"
 #include "ConfigurationCache.h"
 #include "Daemon.h"
+#include "RESTAPI/RESTAPI_command.h"
 #include "RESTAPI/RESTAPI_device_commandHandler.h"
 #include "StorageService.h"
 #include "mock_http.h"
@@ -219,7 +220,7 @@ namespace {
 			: Logger_(logger), PreviousChannel_(logger.getChannel()), PreviousLevel_(logger.getLevel()),
 			  Channel_(new PauseChannel(std::move(message))) {
 			Logger_.setChannel(Channel_);
-			Logger_.setLevel(Poco::Message::PRIO_DEBUG);
+			Logger_.setLevel(Poco::Message::PRIO_TRACE);
 		}
 
 		~PauseAtLog() {
@@ -645,6 +646,191 @@ namespace {
 	}
 
 	const std::string ConfigureOptions = R"(,"UUID":1,"configuration":"{\"uuid\":1}")";
+
+	const std::string ScheduledOptions =
+		R"(,"UUID":1,"configuration":"{\"uuid\":1,\"unit\":{\"name\":\"scheduled-config\"}}")";
+
+	void DeleteConfigure(const std::string &uuid) {
+		Test::MockHTTPServerResponse response;
+		Test::MockHTTPServerRequest request(response, "");
+		request.setMethod(Poco::Net::HTTPRequest::HTTP_DELETE);
+		request.setURI("/api/v1/command/" + uuid);
+		request.set("X-API-KEY", Daemon()->Hash());
+		request.set("X-INTERNAL-NAME", "mango-fms");
+		RESTAPIHandler::BindingMap bindings;
+		Check(RESTAPIHandler::ParseBindings(request.getURI(), RESTAPI_command::PathName(), bindings),
+			  "command deletion must match the REST route");
+		RESTAPI_GenericServerAccounting accounting;
+		RESTAPI_command handler(bindings, Poco::Logger::root(), accounting, 1, true);
+		Worker worker([&] { handler.handleRequest(request, response); });
+		worker.Finish();
+		Check(response.getStatus() == OK, "scheduled configure cancellation must succeed");
+	}
+
+	void ExpectCommittedConfiguration(const Frame &frame, const GWObjects::Device &committed) {
+		const auto config = frame.payload->getObject("params")->getObject("config");
+		Check(frame.payload->getValue<std::string>("method") == "configure" &&
+				  config->getValue<std::uint64_t>("uuid") == committed.UUID && !config->has("unit"),
+			  "automatic configure must send the committed configuration instead of the scheduled payload");
+	}
+
+	void TestCancelledConfigureReconciliation(Gateway &gateway) {
+		for (const bool matches : {false, true}) {
+			const std::string serial = matches ? "020000000134" : "020000000135";
+			CreateDevice(serial);
+			const auto committed = DeviceRecord(serial);
+			const auto due = Utils::Now() + 3600;
+			const auto uuid = ExpectPending(Post(serial, "configure", ScheduledOptions + When(due)), due);
+			Check(DeviceRecord(serial).pendingConfigurationCmd == uuid, "the queued command must own its pending state");
+			DeleteConfigure(uuid);
+			const auto cleared = DeviceRecord(serial);
+			Check(cleared.UUID == committed.UUID && cleared.Configuration == committed.Configuration &&
+					  cleared.pendingConfigurationCmd.empty() && cleared.pendingConfiguration.empty() &&
+					  cleared.pendingUUID == 0 && CommandHistory(serial).empty(),
+				  "cancellation must atomically clear only the scheduled command and its pending state");
+
+			const auto reported = matches ? committed.UUID : committed.UUID - 1;
+			auto connection = gateway.Connect(serial, Send::Confirm, "", reported);
+			connection->ReportState(reported);
+			Check(connection->FrameCount() == (matches ? 0u : 1u),
+				  "reconnection must reconcile a mismatch once and send nothing for a match");
+			if (!matches) {
+				ExpectCommittedConfiguration(connection->WaitForFrame(), committed);
+			}
+		}
+	}
+
+	void TestCancelAfterSchedulerSelection(Gateway &gateway) {
+		const std::string serial = "020000000136";
+		CreateDevice(serial);
+		const auto uuid = ExpectPending(Post(serial, "configure", ScheduledOptions), 0);
+		auto connection = gateway.Connect(serial);
+		PauseAtLog pause(Poco::Logger::get("CMD-MGR-SCHEDULER"),
+						 "Serial=" + serial + " Command=configure Starting processing.");
+		Worker scheduler(RunScheduler);
+		pause.Wait();
+		DeleteConfigure(uuid);
+		pause.Resume();
+		scheduler.Finish();
+		Check(connection->FrameCount() == 0 && CommandHistory(serial).empty(),
+			  "the scheduler must skip a canceled configure already present in its ready batch");
+	}
+
+	void TestConfigureQueueFailureAndNewerOwner(Gateway &gateway, const std::string &dbPath) {
+		const std::string serial = "020000000137";
+		CreateDevice(serial);
+		auto connection = gateway.Connect(serial);
+		const auto due = Utils::Now() + 3600;
+		const auto original = ExpectPending(Post(serial, "configure", ConfigureOptions + When(due)), due);
+		auto oldRecord = CommandRecord(original);
+		const auto previous = DeviceRecord(serial);
+		Poco::Data::Session session("SQLite", dbPath);
+		session << "CREATE TRIGGER reject_configure_queue BEFORE INSERT ON CommandList "
+				   "WHEN NEW.Command='configure' BEGIN SELECT RAISE(ABORT, 'simulated queue write failure'); END;",
+			Poco::Data::Keywords::now;
+
+		const auto failed = Post(serial, "configure", ScheduledOptions + When(due));
+		const auto recovered = DeviceRecord(serial);
+		Check(failed.status == Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR &&
+				  recovered.pendingConfigurationCmd == original && recovered.pendingUUID == previous.pendingUUID &&
+				  recovered.pendingConfiguration == previous.pendingConfiguration && connection->FrameCount() == 0 &&
+				  CommandHistory(serial).size() == 1 && CommandRecord(original).Details == oldRecord.Details,
+			  "failed queue insertion must roll back the old removal and all changes to pending configuration");
+		session << "DROP TRIGGER reject_configure_queue", Poco::Data::Keywords::now;
+
+		const auto replacement = ExpectPending(Post(serial, "configure", ScheduledOptions + When(due)), due);
+		const auto newer = DeviceRecord(serial);
+		// Retain an older row to exercise cleanup after a different command becomes the owner.
+		Check(StorageService()->AddCommand(oldRecord.SerialNumber, oldRecord,
+										   Storage::CommandExecutionType::COMMAND_PENDING, true),
+			  "could not seed the older command for the cleanup race");
+		DeleteConfigure(original);
+		const auto afterCleanup = DeviceRecord(serial);
+		Check(afterCleanup.pendingConfigurationCmd == replacement && afterCleanup.pendingUUID == newer.pendingUUID &&
+				  afterCleanup.pendingConfiguration == newer.pendingConfiguration &&
+				  CommandRecord(replacement).RunAt == due && connection->FrameCount() == 0,
+			  "cleanup of an old command must preserve the replacement owner and payload");
+	}
+
+	void TestExpiredConfigureAfterRestart(const std::string &executable, const std::string &config,
+										 const std::string &dbPath) {
+		const std::string serial = "020000000138";
+		CreateDevice(serial);
+		const auto committed = DeviceRecord(serial);
+		const auto uuid = ExpectPending(Post(serial, "configure", ScheduledOptions), 0);
+		Poco::Data::Session session("SQLite", dbPath);
+		auto older = Utils::Now() - CommandManager()->CommandTimeout() - 1;
+		auto id = uuid;
+		session << "UPDATE CommandList SET Submitted=? WHERE UUID=?", Poco::Data::Keywords::use(older),
+			Poco::Data::Keywords::use(id), Poco::Data::Keywords::now;
+		RunScheduler();
+		const auto expired = CommandRecord(uuid);
+		const auto cleared = DeviceRecord(serial);
+		Check(expired.Status == "expired" && expired.Executed == 0 && cleared.pendingConfiguration.empty() &&
+				  cleared.pendingConfigurationCmd.empty() && cleared.pendingUUID == 0 && cleared.UUID == committed.UUID,
+			  "offline expiry must keep the unsent evidence and clear its pending configuration");
+
+		auto child = Poco::Process::launch(executable, {"--check-expired-configure", config, serial});
+		Check(child.wait() == 0, "a fresh gateway process must reconcile using the committed configuration after expiry");
+	}
+
+	void TestUncertainConfigureRecovery(Gateway &gateway, const std::string &dbPath) {
+		for (const std::string serial : {"020000000139", "020000000140", "020000000141"}) {
+			const bool legacy = serial == "020000000141";
+			const bool missingHistory = legacy || serial == "020000000139";
+			CreateDevice(serial);
+			const auto committed = DeviceRecord(serial);
+			auto uuid = ExpectPending(Post(serial, "configure", ScheduledOptions), 0);
+			auto original = gateway.Connect(serial, Send::Confirm, "");
+			RunScheduler();
+			const auto sent = CommandRecord(uuid);
+			const auto pending = DeviceRecord(serial);
+			Check(sent.Executed > 0 && sent.Status == "executed" && original->FrameCount() == 1,
+				  "the scheduler must record the configure attempt and send one frame");
+			original->Disconnect();
+
+			Poco::Data::Session session("SQLite", dbPath);
+			const auto reported = committed.UUID - 1;
+			if (missingHistory) {
+				session << "DELETE FROM CommandList WHERE UUID=?", Poco::Data::Keywords::use(uuid), Poco::Data::Keywords::now;
+				if (legacy) {
+					auto device = serial;
+					session << "UPDATE Devices SET pendingConfigurationCmd='' WHERE SerialNumber=?",
+						Poco::Data::Keywords::use(device), Poco::Data::Keywords::now;
+				}
+				session << "ALTER TABLE CommandList RENAME TO UnavailableCommandList", Poco::Data::Keywords::now;
+			}
+			auto reconnected = gateway.Connect(serial, Send::Confirm, "", reported);
+			Check(reconnected->FrameCount() == 0 &&
+					  DeviceRecord(serial).pendingConfigurationCmd == (legacy ? "" : uuid) &&
+					  DeviceRecord(serial).pendingConfiguration == pending.pendingConfiguration,
+				  "lost acknowledgement or lookup error must leave the pending configuration protected");
+
+			if (missingHistory) {
+				session << "ALTER TABLE UnavailableCommandList RENAME TO CommandList", Poco::Data::Keywords::now;
+				reconnected->ReportState(reported);
+				if (legacy) {
+					uuid = DeviceRecord(serial).pendingConfigurationCmd;
+				}
+				const auto recovery = CommandRecord(uuid);
+				Check(recovery.Status == "executing" && recovery.Executed > 0 && reconnected->FrameCount() == 0,
+					  "missing history must start a bounded recovery window without sending");
+				auto older = Utils::Now() - CommandManager()->CommandTimeout() - 1;
+				session << "UPDATE CommandList SET Executed=?, Submitted=? WHERE UUID=?",
+					Poco::Data::Keywords::use(older), Poco::Data::Keywords::use(older),
+					Poco::Data::Keywords::use(uuid), Poco::Data::Keywords::now;
+				reconnected->ReportState(reported);
+				ExpectCommittedConfiguration(reconnected->WaitForFrame(), committed);
+				Check(reconnected->FrameCount() == 1, "recovery may reconcile only the committed configuration");
+			} else {
+				reconnected->ReportState(pending.pendingUUID);
+				const auto applied = DeviceRecord(serial);
+				Check(reconnected->FrameCount() == 0 && applied.UUID == pending.pendingUUID &&
+						  applied.Configuration == pending.pendingConfiguration && applied.pendingConfigurationCmd.empty(),
+					  "an AP report can confirm an uncertain configure without any resend");
+			}
+		}
+	}
 
 	void TestAutomaticConfigureDeferral(Gateway &gateway) {
 		struct Scenario {
@@ -1221,6 +1407,17 @@ int main(int argc, char **argv) {
 			return 0;
 		}
 
+		if (argc == 4 && std::string(argv[1]) == "--check-expired-configure") {
+			InitializeGateway(argv[2]);
+			Gateway gateway;
+			const std::string serial = argv[3];
+			const auto committed = DeviceRecord(serial);
+			auto connection = gateway.Connect(serial, Send::Confirm, "", committed.UUID - 1);
+			ExpectCommittedConfiguration(connection->WaitForFrame(), committed);
+			Check(connection->FrameCount() == 1, "recovery after restart must send one frame");
+			return 0;
+		}
+
 		Poco::TemporaryFile directory;
 		std::filesystem::create_directories(directory.path());
 		const auto config = directory.path() + "/test.properties";
@@ -1244,6 +1441,11 @@ int main(int argc, char **argv) {
 		const auto dbPath = directory.path() + "/test.db";
 		TestScheduledUpgradeSurvivesReconnectAndRestart(gateway, argv[0], config, dbPath);
 		TestSchedulerOverlap(gateway);
+		TestCancelledConfigureReconciliation(gateway);
+		TestCancelAfterSchedulerSelection(gateway);
+		TestConfigureQueueFailureAndNewerOwner(gateway, dbPath);
+		TestExpiredConfigureAfterRestart(argv[0], config, dbPath);
+		TestUncertainConfigureRecovery(gateway, dbPath);
 		TestAutomaticConfigureDeferral(gateway);
 		TestAutomaticConfigureAdmission(gateway);
 		TestAutomaticConfigureFailureReleasesReservation(gateway, dbPath);
