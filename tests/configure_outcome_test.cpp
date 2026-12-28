@@ -208,9 +208,14 @@ int main() {
 	// 8. Secret redaction in errorText
 	{
 		const std::string Redacted = SanitizeConfigureMessageText(
-			"Invalid radius secret: radius_secret=topsecret123, passphrase=\"my wifi pass\"\nnext");
+			"Invalid radius secret: radius_secret=topsecret123, passphrase=\"my wifi pass\", "
+			"key=sample_key, token=sample_tok, /encryption/key: sample_enc, monkey=safe\nnext");
 		assert(Redacted.find("topsecret123") == std::string::npos);
 		assert(Redacted.find("my wifi pass") == std::string::npos);
+		assert(Redacted.find("sample_key") == std::string::npos);
+		assert(Redacted.find("sample_tok") == std::string::npos);
+		assert(Redacted.find("sample_enc") == std::string::npos);
+		assert(Redacted.find("monkey=safe") != std::string::npos);
 		assert(Redacted.find('\n') == std::string::npos);
 
 		const std::string PemRedacted =

@@ -48,6 +48,23 @@ namespace {
 	constexpr auto BadRequest = Poco::Net::HTTPResponse::HTTP_BAD_REQUEST;
 	using namespace std::chrono_literals;
 
+	void Check(bool condition, const std::string &message) {
+		if (!condition) {
+			throw std::runtime_error(message);
+		}
+	}
+
+	Poco::JSON::Object::Ptr Parse(const std::string &json) {
+		Poco::JSON::Parser parser;
+		return parser.parse(json).extract<Poco::JSON::Object::Ptr>();
+	}
+
+	struct Frame {
+		Poco::JSON::Object::Ptr payload;
+		std::uint64_t sent;
+		std::chrono::milliseconds acknowledgementWait;
+	};
+
 	std::string ConfigureReply(const Frame &frame, int error = 0, const std::string &text = "ok") {
 		const auto params = frame.payload->getObject("params");
 		const auto serial = params->getValue<std::string>("serial");
@@ -66,26 +83,9 @@ namespace {
 		return os.str();
 	}
 
-	void Check(bool condition, const std::string &message) {
-		if (!condition) {
-			throw std::runtime_error(message);
-		}
-	}
-
-	Poco::JSON::Object::Ptr Parse(const std::string &json) {
-		Poco::JSON::Parser parser;
-		return parser.parse(json).extract<Poco::JSON::Object::Ptr>();
-	}
-
-	struct Frame {
-		Poco::JSON::Object::Ptr payload;
-		std::uint64_t sent;
-		std::chrono::milliseconds acknowledgementWait;
-	};
-
 	class TestConnection : public AP_Connection {
 	  public:
-		enum class FirstSend { Confirm, Hold, Disconnect, ReplyBeforeSendFailure, ThrowAfterWrite };
+		enum class FirstSend { Confirm, Hold, Disconnect, ReplyBeforeSendFailure, ThrowAfterWrite, Manual };
 
 		TestConnection(const std::string &serial, AP_Server &server, FirstSend action, std::string reply)
 			: AP_Connection(Poco::Logger::root(), nullptr, Utils::SerialNumberToInt(serial)),
@@ -119,6 +119,9 @@ namespace {
 			if (first && Action_ == FirstSend::Hold && !Release_.tryWait(5000)) {
 				return false;
 			}
+			if (Action_ == FirstSend::Manual) {
+				return true;
+			}
 			const auto &reply = first ? Reply_ : Ack;
 			if (!reply.empty()) {
 				Respond(frame, reply);
@@ -127,7 +130,12 @@ namespace {
 		}
 
 		void Respond(const Frame &frame, const std::string &payload = Ack) {
-			auto reply = Parse(payload);
+			const auto effectivePayload =
+				(payload == Ack && frame.payload &&
+				 frame.payload->getValue<std::string>("method") == "configure")
+					? ConfigureReply(frame)
+					: payload;
+			auto reply = Parse(effectivePayload);
 			reply->set("jsonrpc", "2.0");
 			reply->set("id", frame.payload->getValue<std::uint64_t>("id"));
 			std::ostringstream framePayload;
@@ -1839,20 +1847,31 @@ namespace {
 	void TestMduConfigureLifecycle(Gateway &gateway) {
 		const std::string serial = "020000000199";
 		CreateDevice(serial);
-		auto connection = gateway.Connect(serial, Send::Confirm, "");
+		auto connection = gateway.Connect(serial, Send::Manual, "");
 
 		auto runConfigure = [&](const std::string &query,
 								const std::function<std::string(const Frame &)> &makeReply) {
 			const auto frameIndex = connection->FrameCount();
 			HttpResponse resp{};
 			Worker post([&] {
-				resp = Post(serial, "configure", ScheduledOptions + When(0), query);
+				resp = Post(serial, "configure", ConfigureOptions + When(0), query);
 			});
-			const auto frame = connection->WaitForFrame(frameIndex);
-			const auto targetUUID = frame.payload->getObject("params")->getValue<std::uint64_t>("uuid");
-			connection->Respond(frame, makeReply(frame));
-			post.Finish();
-			return std::pair{resp, targetUUID};
+			try {
+				const auto frame = connection->WaitForFrame(frameIndex);
+				const auto targetUUID =
+					frame.payload->getObject("params")->getValue<std::uint64_t>("uuid");
+				connection->Respond(frame, makeReply(frame));
+				post.Finish();
+				return std::pair{resp, targetUUID};
+			} catch (const std::exception &e) {
+				post.Finish();
+				std::ostringstream os;
+				if (resp.body)
+					resp.body->stringify(os);
+				throw std::runtime_error(std::string(e.what()) + " (http=" +
+										 std::to_string(static_cast<int>(resp.status)) +
+										 " body=" + os.str() + ")");
+			}
 		};
 
 		// 1. error == 0 promotes Devices and completes command.
@@ -1880,14 +1899,43 @@ namespace {
 				  DeviceRecord(serial).UUID == prevUUID && DeviceRecord(serial).pendingUUID == 0,
 			  "error==2 configure must clear pending without promoting Devices");
 
-		// 4. error == 1 with ?strict=true returns HTTP 400 failed but still promotes Devices.
-		const auto [strictResp, strictUUID] =
-			runConfigure("?strict=true", [](const Frame &f) { return ConfigureReply(f, 1, "Partial"); });
-		Check(strictResp.status == BadRequest &&
-				  strictResp.body->getValue<std::string>("status") == "failed" &&
-				  strictResp.body->getValue<std::uint64_t>("errorCode") == 1 &&
-				  DeviceRecord(serial).UUID == strictUUID && DeviceRecord(serial).pendingUUID == 0,
-			  "strict error==1 configure must return 400 failed while promoting Devices");
+		// 4. error == 1 with StrictConfigure=true persists failed (ErrorCode=1) while promoting Devices.
+		{
+			GWObjects::CommandDetails strictCmd;
+			strictCmd.UUID = MicroServiceCreateUUID();
+			strictCmd.SerialNumber = serial;
+			strictCmd.Command = uCentralProtocol::CONFIGURE;
+			strictCmd.SubmittedBy = "test";
+			Poco::JSON::Object strictParams;
+			Check(StorageService()->QueueConfigureCommand(strictCmd, R"({"uuid":1})", strictParams) &&
+					  StorageService()->StartConfigureDispatch(strictCmd.UUID),
+				  "could not stage strict configure");
+			std::string strictBusy;
+			APCommands::Commands strictBusyCmd = APCommands::Commands::unknown;
+			auto strictRes = CommandManager()->ReserveCommand(serial, strictCmd.UUID,
+															  APCommands::Commands::configure,
+															  strictBusy, strictBusyCmd);
+			Check(static_cast<bool>(strictRes), "could not reserve strict configure");
+			const auto strictFrameIdx = connection->FrameCount();
+			bool strictSent = false;
+			auto strictPromise = CommandManager()->PostCommand(
+				CommandManager()->Next_RPC_ID(), APCommands::Commands::configure, serial,
+				uCentralProtocol::CONFIGURE, strictParams, strictCmd.UUID, strictSent, true, false,
+				5000ms, false, true);
+			Check(strictSent && strictPromise != nullptr, "could not send strict configure");
+			StorageService()->MarkConfigureSent(strictCmd.UUID);
+			auto strictFuture = strictPromise->get_future();
+			const auto strictFrame = connection->WaitForFrame(strictFrameIdx);
+			const auto strictUUID =
+				strictFrame.payload->getObject("params")->getValue<std::uint64_t>("uuid");
+			connection->Respond(strictFrame, ConfigureReply(strictFrame, 1, "Partial"));
+			Check(strictFuture.wait_for(5s) == std::future_status::ready,
+				  "strict configure promise did not resolve");
+			const auto strictRecord = CommandRecord(strictCmd.UUID);
+			Check(strictRecord.Status == "failed" && strictRecord.ErrorCode == 1 &&
+					  DeviceRecord(serial).UUID == strictUUID && DeviceRecord(serial).pendingUUID == 0,
+				  "strict error==1 configure must persist failed while promoting Devices");
+		}
 
 		// 5. Identity mismatch (wrong uuid with error==0) fails closed without promoting Devices.
 		const auto beforeMismatch = DeviceRecord(serial).UUID;
@@ -1936,6 +1984,85 @@ namespace {
 		Check(StorageService()->SetCommandTimedOut(queued.UUID) &&
 				  CommandRecord(queued.UUID).Completed == afterTimeout.Completed,
 			  "SetCommandTimedOut must be idempotent for already-timedout configure");
+
+		// 8. Stale A-after-B ResolveConfigureAcknowledgement must not mutate newer staged B.
+		GWObjects::CommandDetails cmdB;
+		cmdB.UUID = MicroServiceCreateUUID();
+		cmdB.SerialNumber = serial;
+		cmdB.Command = uCentralProtocol::CONFIGURE;
+		cmdB.SubmittedBy = "test";
+		Poco::JSON::Object paramsB;
+		Check(StorageService()->QueueConfigureCommand(cmdB, R"({"uuid":1})", paramsB),
+			  "could not stage newer configure B");
+		const auto stagedB = DeviceRecord(serial);
+		StorageService()->ResolveConfigureAcknowledgement(serial, "stale-cmd-A",
+														 stagedB.pendingUUID - 1, true, true);
+		StorageService()->ResolveConfigureAcknowledgement(serial, "stale-cmd-A",
+														 stagedB.pendingUUID, false, true);
+		const auto afterStale = DeviceRecord(serial);
+		Check(afterStale.UUID == stagedB.UUID &&
+				  afterStale.pendingUUID == stagedB.pendingUUID &&
+				  afterStale.pendingConfigurationCmd == cmdB.UUID &&
+				  afterStale.pendingConfiguration == stagedB.pendingConfiguration,
+			  "stale ResolveConfigureAcknowledgement for A must leave newer staged B untouched");
+
+		// 9. compress_cmd=true configure reads uncompressed CommandList.Details UUID and promotes Devices.
+		std::string compSerial = "020000000200";
+		CreateDevice(compSerial);
+		auto capsJson =
+			Parse(R"({"compatible":"test","model":"test","platform":"ap","compress_cmd":true})");
+		Config::Capabilities caps(capsJson);
+		auto capSess = StorageService()->StartSession();
+		Check(StorageService()->UpdateDeviceCapabilities(capSess, compSerial, caps),
+			  "could not set compress_cmd capability");
+		auto compConn = gateway.Connect(compSerial, Send::Manual, "");
+		HttpResponse compResp{};
+		Worker compPost([&] {
+			compResp = Post(compSerial, "configure", ConfigureOptions + When(0));
+		});
+		const auto compFrame = compConn->WaitForFrame(0);
+		const auto compParams = compFrame.payload->getObject("params");
+		Check(compParams->has(uCentralProtocol::COMPRESS_64),
+			  "compress_cmd=true must send compressed params over the wire");
+		std::string uncompressedParams;
+		Check(Utils::ExtractBase64CompressedData(
+				  compParams->getValue<std::string>(uCentralProtocol::COMPRESS_64),
+				  uncompressedParams,
+				  compParams->getValue<std::uint64_t>(uCentralProtocol::COMPRESS_SZ)),
+			  "could not decompress wire configure params");
+		const auto compTargetUUID = Parse(uncompressedParams)->getValue<std::uint64_t>("uuid");
+		compConn->Respond(compFrame,
+						  R"({"result":{"serial":")" + compSerial + R"(","uuid":)" +
+							  std::to_string(compTargetUUID) +
+							  R"(,"status":{"error":0,"text":"Compressed OK"}}})");
+		compPost.Finish();
+		Check(compResp.status == OK &&
+				  compResp.body->getValue<std::string>("status") == "completed" &&
+				  compResp.body->getValue<std::uint64_t>("errorCode") == 0 &&
+				  DeviceRecord(compSerial).UUID == compTargetUUID &&
+				  DeviceRecord(compSerial).pendingUUID == 0,
+			  "compress_cmd=true configure must extract Details.uuid and promote Devices");
+
+		// 10. Sync configure wait timeout returns HTTP 200 pending without promoting Devices.
+		auto &appCfg = Poco::Util::Application::instance().config();
+		appCfg.setInt("configure.timeout", 150);
+		const auto beforeWaitTimeout = DeviceRecord(compSerial).UUID;
+		HttpResponse timeoutResp{};
+		Worker timeoutPost([&] {
+			timeoutResp = Post(compSerial, "configure", ConfigureOptions + When(0));
+		});
+		const auto ignoredFrame = compConn->WaitForFrame(1);
+		(void)ignoredFrame;
+		timeoutPost.Finish();
+		appCfg.remove("configure.timeout");
+		const auto afterWaitTimeout = DeviceRecord(compSerial);
+		Check(timeoutResp.status == OK &&
+				  timeoutResp.body->getValue<std::string>("status") == "pending" &&
+				  timeoutResp.body->getValue<std::uint64_t>("executed") > 0 &&
+				  timeoutResp.body->getValue<std::uint64_t>("completed") == 0 &&
+				  afterWaitTimeout.UUID == beforeWaitTimeout &&
+				  afterWaitTimeout.pendingUUID > beforeWaitTimeout,
+			  "sync configure timeout must return 200 pending without promoting Devices");
 	}
 
 	void TestPersistenceFailurePreservesAck(Gateway &gateway, const std::string &dbPath) {

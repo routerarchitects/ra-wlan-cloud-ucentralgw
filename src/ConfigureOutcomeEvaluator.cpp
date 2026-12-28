@@ -71,9 +71,10 @@ namespace OpenWifi {
 				return "[REDACTED]";
 			}
 
-			static constexpr std::array<const char *, 12> kSensitiveKeys{
-				"password",  "passphrase", "pre_shared", "pre-shared", "shared_secret", "secret",
-				"psk",       "api_key",    "apikey",     "auth_token", "access_token",  "credential"};
+			static constexpr std::array<const char *, 14> kSensitiveKeys{
+				"password", "passphrase", "pre_shared", "pre-shared", "shared_secret",
+				"secret",   "psk",        "api_key",    "apikey",     "auth_token",
+				"access_token", "credential", "key",    "token"};
 
 			std::string Result = CleanText;
 			std::string ResultLower = Lower;
@@ -81,6 +82,10 @@ namespace OpenWifi {
 				const std::size_t KeyLen = std::strlen(Key);
 				std::size_t Pos = 0;
 				while ((Pos = ResultLower.find(Key, Pos)) != std::string::npos) {
+					if (Pos > 0 && std::isalnum(static_cast<unsigned char>(ResultLower[Pos - 1]))) {
+						Pos += KeyLen;
+						continue;
+					}
 					std::size_t Scan = Pos + KeyLen;
 					// Skip optional closing quote / identifier suffix before separator
 					while (Scan < Result.size() &&
