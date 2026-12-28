@@ -2063,6 +2063,29 @@ namespace {
 				  afterWaitTimeout.UUID == beforeWaitTimeout &&
 				  afterWaitTimeout.pendingUUID > beforeWaitTimeout,
 			  "sync configure timeout must return 200 pending without promoting Devices");
+
+		// 11. Queued upgrade receiving top-level JSON-RPC error must NOT be marked completed.
+		std::string upgSerial = "020000000201";
+		CreateDevice(upgSerial);
+		auto upgConn = gateway.Connect(upgSerial, Send::Manual, "");
+		GWObjects::CommandDetails upgCmd;
+		upgCmd.UUID = MicroServiceCreateUUID();
+		upgCmd.SerialNumber = upgSerial;
+		upgCmd.Command = uCentralProtocol::UPGRADE;
+		upgCmd.SubmittedBy = "test";
+		upgCmd.Submitted = Utils::Now();
+		upgCmd.Details =
+			R"({"serial":")" + upgSerial + R"(","uri":"https://example.test/firmware.bin","when":0})";
+		Check(StorageService()->AddCommand(upgCmd.SerialNumber, upgCmd,
+										   Storage::CommandExecutionType::COMMAND_PENDING),
+			  "could not queue upgrade for JSON-RPC error regression test");
+		RunScheduler();
+		const auto upgFrame = upgConn->WaitForFrame(0);
+		upgConn->Respond(upgFrame, R"({"error":{"code":-32602,"message":"Invalid parameters"}})");
+		Poco::Thread::sleep(200);
+		const auto upgAfter = CommandRecord(upgCmd.UUID);
+		Check(upgAfter.Status == "executed" && upgAfter.Completed == 0,
+			  "queued upgrade receiving top-level JSON-RPC error must not be marked completed");
 	}
 
 	void TestPersistenceFailurePreservesAck(Gateway &gateway, const std::string &dbPath) {

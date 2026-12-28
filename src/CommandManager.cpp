@@ -71,7 +71,15 @@ namespace OpenWifi {
 										   fmt::format("({}): Received RPC answer {}. Command={}",
 													   SerialNumberStr, ID,
 													   APCommands::to_string(RPC->second.Command)));
-								if (RPC->second.Command == APCommands::Commands::script) {
+								if (RPC->second.Command != APCommands::Commands::configure &&
+									!Payload->has(uCentralProtocol::RESULT)) {
+									poco_warning(
+										Logger(),
+										fmt::format("({}): Ignoring non-result RPC reply {} for "
+													"non-configure command {}.",
+													SerialNumberStr, ID,
+													APCommands::to_string(RPC->second.Command)));
+								} else if (RPC->second.Command == APCommands::Commands::script) {
 									CompleteScriptCommand(RPC->second, Payload, rpc_execution_time);
 								} else if (RPC->second.Command == APCommands::Commands::telemetry) {
 									CompleteTelemetryCommand(RPC->second, Payload,
