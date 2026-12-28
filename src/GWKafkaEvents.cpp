@@ -4,6 +4,8 @@
 
 #include "GWKafkaEvents.h"
 
+#include "framework/MicroServiceFuncs.h"
+
 namespace OpenWifi {
 
 	void GWKafkaEvents::Send() {
@@ -12,8 +14,91 @@ namespace OpenWifi {
 			Event.set("type", type_);
 			Event.set("timestamp", timestamp_);
 			Event.set("payload", payload_);
-			KafkaManager()->PostMessage(KafkaTopics::DEVICE_EVENT_QUEUE, Utils::IntToSerialNumber(serialNumber_), Event);
+			KafkaManager()->PostMessage(KafkaTopics::DEVICE_EVENT_QUEUE,
+										Utils::IntToSerialNumber(serialNumber_), Event);
 		}
+	}
+
+	void DeviceConfigurationChangeKafkaEvent::PopulatePayload(std::uint64_t maxPayloadSize) {
+		payload_->set("serialNumber", Utils::IntToSerialNumber(serialNumber_));
+		if (!details_.CommandUUID.empty()) {
+			payload_->set("commandUUID", details_.CommandUUID);
+		}
+		if (details_.ConfigurationUUID > 0) {
+			payload_->set("configurationUUID", details_.ConfigurationUUID);
+		}
+		if (!details_.Status.empty()) {
+			const std::string EventId =
+				details_.EventId.empty() ? MicroServiceCreateUUID() : details_.EventId;
+			payload_->set("eventId", EventId);
+			payload_->set("status", details_.Status);
+		}
+		if (details_.ErrorCode.has_value()) {
+			payload_->set("errorCode", static_cast<Poco::Int64>(*details_.ErrorCode));
+		}
+		if (!details_.ErrorText.empty()) {
+			payload_->set("errorText", details_.ErrorText);
+		}
+
+		// Only emit configuration payload on success (failed/timedout pass config_ == nullptr).
+		if (config_ != nullptr) {
+			std::ostringstream os;
+			config_->stringify(os);
+			if (os.str().size() + 1024 > maxPayloadSize) {
+				payload_->set("configuration", "{}");
+				payload_->set("configurationTooBig", true);
+			} else {
+				payload_->set("configuration", *config_);
+			}
+		}
+	}
+
+	bool DeviceConfigurationChangeKafkaEvent::ShouldEmit() const {
+		if (details_.Status == "failed" || details_.Status == "timedout") {
+			return MicroServiceConfigGetBool("configure.kafka.emit_non_success", true);
+		}
+		return true;
+	}
+
+	DeviceConfigurationChangeKafkaEvent::~DeviceConfigurationChangeKafkaEvent() {
+		if (!ShouldEmit()) {
+			return;
+		}
+		PopulatePayload(KafkaManager()->KafkaManagerMaximumPayloadSize());
+		Send();
+	}
+
+	void EmitConfigureOutcomeKafkaEvent(const std::string &serialNumber, std::uint64_t timestamp,
+										const std::string &commandUUID,
+										std::uint64_t configurationUUID,
+										const ConfigureOutcomeDecision &decision,
+										const Poco::JSON::Object::Ptr &config) {
+		ConfigurationChangeKafkaDetails Details;
+		Details.CommandUUID = commandUUID;
+		Details.ConfigurationUUID = configurationUUID;
+		Details.EventId = MicroServiceCreateUUID();
+		Details.Status = decision.CanonicalSuccess ? "success" : "failed";
+		Details.ErrorCode = decision.KafkaErrorCode;
+		if (!decision.CanonicalSuccess || (decision.KafkaErrorCode.has_value() && *decision.KafkaErrorCode != 0)) {
+			Details.ErrorText = decision.SanitizedErrorText;
+		}
+		DeviceConfigurationChangeKafkaEvent KEvent(
+			Utils::SerialNumberToInt(serialNumber), timestamp,
+			decision.CanonicalSuccess ? config : nullptr, std::move(Details));
+	}
+
+	void EmitConfigureTimeoutKafkaEvent(const std::string &serialNumber, std::uint64_t timestamp,
+										const std::string &commandUUID,
+										std::uint64_t configurationUUID) {
+		ConfigurationChangeKafkaDetails Details;
+		Details.CommandUUID = commandUUID;
+		Details.ConfigurationUUID = configurationUUID;
+		Details.EventId = MicroServiceCreateUUID();
+		Details.Status = "timedout";
+		Details.ErrorCode = -1;
+		Details.ErrorText = "Command timed out";
+		DeviceConfigurationChangeKafkaEvent KEvent(
+			Utils::SerialNumberToInt(serialNumber), timestamp, nullptr, std::move(Details));
 	}
 
 } // namespace OpenWifi

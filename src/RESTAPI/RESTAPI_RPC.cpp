@@ -172,12 +172,16 @@ namespace OpenWifi::RESTAPI_RPC {
 			return Handler->ReturnStatus(Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR);
 		}
 
+		const bool StrictConfigure =
+			(Command == APCommands::Commands::configure && Handler != nullptr &&
+			 Handler->GetBoolParameter("strict", false));
 		bool Sent;
 		std::chrono::time_point<std::chrono::high_resolution_clock> rpc_submitted =
 			std::chrono::high_resolution_clock::now();
 		std::shared_ptr<CommandManager::promise_type_t> rpc_endpoint =
 			CommandManager()->PostCommand(RPCID, Command, Cmd.SerialNumber, Cmd.Command, Params,
-										  Cmd.UUID, Sent, true, Deferred, WaitTimeInMs, OnlineOnly);
+										  Cmd.UUID, Sent, true, Deferred, WaitTimeInMs, OnlineOnly,
+										  StrictConfigure);
 
 		if (OnlineOnly && (!Sent || rpc_endpoint == nullptr)) {
 			return Handler->BadRequest(RESTAPI::Errors::DeviceNotConnected);
@@ -221,6 +225,48 @@ namespace OpenWifi::RESTAPI_RPC {
 				Cmd.executionTime = rpc_execution_time.count();
 				const auto Status = ReadUpgradeAcknowledgement(rpc_answer, Cmd);
 				return SetCommandStatus(Cmd, Request, Response, Handler, Status, Logger, Policy);
+			}
+			// CommandManager::CompleteConfigureCommand() owns persistence, Devices resolution,
+			// and Kafka outcome emission for all configure replies. Re-read the persisted row here.
+			if (Command == APCommands::Commands::configure) {
+				GWObjects::CommandDetails PersistedCmd;
+				if (!StorageService()->GetCommand(Cmd.UUID, PersistedCmd)) {
+					Logger.error(fmt::format(
+						"{},{}: Failed to reload persisted configure command.", Cmd.UUID, RPCID));
+					if (Handler != nullptr) {
+						Handler->ReturnStatus(Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR);
+					}
+					return;
+				}
+				Cmd = PersistedCmd;
+				if (Cmd.Status == "pending" || Cmd.Status == "executing" ||
+					Cmd.Status == "executed") {
+					Logger.error(fmt::format(
+						"{},{}: Configure command did not reach terminal status (status={}).",
+						Cmd.UUID, RPCID, Cmd.Status));
+					if (Handler != nullptr) {
+						Handler->ReturnStatus(Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR);
+					}
+					return;
+				}
+				if (Handler == nullptr) {
+					return;
+				}
+				Poco::Net::HTTPResponse::HTTPStatus cmd_status = Poco::Net::HTTPResponse::HTTP_OK;
+				if (Cmd.ErrorCode > 0 && StrictConfigure) {
+					cmd_status = Poco::Net::HTTPResponse::HTTP_BAD_REQUEST;
+				}
+				if (cmd_status == Poco::Net::HTTPResponse::HTTP_OK && Cmd.Status == "completed" &&
+					Cmd.ErrorCode == 0 && ObjectToReturn != nullptr) {
+					Handler->ReturnObject(*ObjectToReturn);
+				} else {
+					Poco::JSON::Object O;
+					Cmd.to_json(O);
+					Handler->ReturnObject(O, cmd_status);
+				}
+				Logger.information(
+					fmt::format("{},{}: Completed in {:.3f}ms.", Cmd.UUID, RPCID, Cmd.executionTime));
+				return;
 			}
 			if (!rpc_answer->has(uCentralProtocol::RESULT) ||
 				!rpc_answer->isObject(uCentralProtocol::RESULT)) {
@@ -308,22 +354,8 @@ namespace OpenWifi::RESTAPI_RPC {
 								Storage::CommandExecutionType::COMMAND_FAILED, Logger);
 			}
 
-			if (Cmd.ErrorCode == 0 && Cmd.Command == uCentralProtocol::CONFIGURE) {
-				//	we need to post a kafka event for this.
-				if (Params.has(uCentralProtocol::CONFIG) && Params.isObject(uCentralProtocol::CONFIG)) {
-					auto Config = Params.get(uCentralProtocol::CONFIG)
-									  .extract<Poco::JSON::Object::Ptr>();
-					DeviceConfigurationChangeKafkaEvent KEvent(
-						Utils::SerialNumberToInt(Cmd.SerialNumber), Utils::Now(),
-						Config);
-						
-				}
-			}
-
 			//	Add the completed command to the database...
-			if (Command != APCommands::Commands::configure) {
-				StorageService()->AddCommand(Cmd.SerialNumber, Cmd, Storage::CommandExecutionType::COMMAND_COMPLETED);
-			}
+			StorageService()->AddCommand(Cmd.SerialNumber, Cmd, Storage::CommandExecutionType::COMMAND_COMPLETED);
 
 			if (ObjectToReturn && Handler) {
 				Handler->ReturnObject(*ObjectToReturn);

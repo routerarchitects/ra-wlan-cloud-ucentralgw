@@ -86,6 +86,7 @@ namespace OpenWifi {
 				std::chrono::high_resolution_clock::now();
 			std::shared_ptr<promise_type_t> rpc_entry;
 			bool Deferred = false;
+			bool StrictConfigure = false;
 		};
 
 		struct RPCResponse {
@@ -128,9 +129,9 @@ namespace OpenWifi {
 					const std::string &Method, const Poco::JSON::Object &Params,
 					const std::string &UUID, bool &Sent, bool rpc, bool Deferred,
 					std::chrono::milliseconds WaitTimeInMs = std::chrono::milliseconds{30000},
-					bool OnlineOnly = false) {
+					bool OnlineOnly = false, bool StrictConfigure = false) {
 			return PostCommand(RPC_ID, Command, SerialNumber, Method, Params, UUID, false, false,
-							   Sent, rpc, Deferred, WaitTimeInMs, OnlineOnly);
+							   Sent, rpc, Deferred, WaitTimeInMs, OnlineOnly, StrictConfigure);
 		}
 
 		std::shared_ptr<promise_type_t>
@@ -226,7 +227,7 @@ namespace OpenWifi {
 					const std::string &UUID, bool oneway_rpc, bool disk_only, bool &Sent,
 					bool rpc_call, bool Deferred = false,
 					std::chrono::milliseconds WaitTimeInMs = std::chrono::milliseconds{30000},
-					bool OnlineOnly = false);
+					bool OnlineOnly = false, bool StrictConfigure = false);
 
 		bool FindRunningCommand(std::uint64_t SerialNumber, std::string &UUID,
 								APCommands::Commands &Command) const;
@@ -235,7 +236,7 @@ namespace OpenWifi {
 								   std::chrono::duration<double, std::milli> rpc_execution_time);
 		bool CompleteTelemetryCommand(CommandInfo &Command, const Poco::JSON::Object::Ptr &Payload,
 									  std::chrono::duration<double, std::milli> rpc_execution_time);
-		bool CompleteConfigureCommand(CommandInfo &Command, const Poco::JSON::Object::Ptr &Payload,
+		bool CompleteConfigureCommand(CommandInfo Command, const Poco::JSON::Object::Ptr &Payload,
 									  std::chrono::duration<double, std::milli> rpc_execution_time);
 
 		CommandManager() noexcept

@@ -272,6 +272,10 @@ namespace OpenWifi {
 		bool CommandCompleted(std::string &UUID, Poco::JSON::Object::Ptr ReturnVars,
 							  const std::chrono::duration<double, std::milli> &execution_time,
 							  bool FullCommand);
+		bool CompleteConfigureRecord(const std::string &UUID, std::uint64_t CompletedAt,
+									 std::uint64_t ErrorCode, const std::string &ErrorText,
+									 const std::string &Results, const std::string &Status,
+									 double ExecutionTimeMs, bool &Transitioned);
 		bool AttachFileDataToCommand(const std::string &UUID, const std::stringstream &s,
 									 const std::string &Type, const std::string &SerialNumber = "",
 									 const std::string &Command = "", bool Deferred = false);

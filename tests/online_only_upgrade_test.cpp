@@ -48,6 +48,24 @@ namespace {
 	constexpr auto BadRequest = Poco::Net::HTTPResponse::HTTP_BAD_REQUEST;
 	using namespace std::chrono_literals;
 
+	std::string ConfigureReply(const Frame &frame, int error = 0, const std::string &text = "ok") {
+		const auto params = frame.payload->getObject("params");
+		const auto serial = params->getValue<std::string>("serial");
+		const auto uuid = params->getValue<std::uint64_t>("uuid");
+		Poco::JSON::Object reply;
+		Poco::JSON::Object result;
+		Poco::JSON::Object status;
+		status.set("error", error);
+		status.set("text", text);
+		result.set("serial", serial);
+		result.set("uuid", uuid);
+		result.set("status", status);
+		reply.set("result", result);
+		std::ostringstream os;
+		reply.stringify(os);
+		return os.str();
+	}
+
 	void Check(bool condition, const std::string &message) {
 		if (!condition) {
 			throw std::runtime_error(message);
@@ -1174,7 +1192,7 @@ namespace {
 			  "bulk deletion must retain transmission evidence once the scheduler has claimed the configure");
 		connection->ReportState(DeviceRecord(serial).UUID - 1);
 		Check(connection->FrameCount() == 1, "a configure with an unresolved acknowledgement must not be sent twice");
-		connection->Respond(frame);
+		connection->Respond(frame, ConfigureReply(frame));
 		WaitForCommandStatus(uuid, "completed");
 	}
 
@@ -1446,7 +1464,7 @@ namespace {
 				  framesBeforeRegistration == 0 && connection->FrameCount() == 1,
 			  "the same configure must block upgrade before registration and while outstanding");
 		ExpectUpgradeResult(otherUpgrade, otherConnection->WaitForFrame(), "completed");
-		connection->Respond(frame);
+		connection->Respond(frame, ConfigureReply(frame));
 		WaitForCommandStatus(configureRecord.UUID, "completed");
 		const auto upgrade = Upgrade(serial, OnlineOnly);
 		ExpectUpgradeResult(upgrade, connection->WaitForFrame(1), "completed");
@@ -1656,7 +1674,7 @@ namespace {
 
 		const auto frame = connection->WaitForFrame();
 		const auto duringExecution = Upgrade(serial, OnlineOnly);
-		connection->Respond(frame);
+		connection->Respond(frame, ConfigureReply(frame));
 		WaitForCommandStatus(uuid, "completed");
 
 		for (const auto &response : {duringAdmission, duringExecution}) {
@@ -1816,6 +1834,108 @@ namespace {
 		Check(prior.Status == "timedout" && prior.Executed == timedOut.Executed &&
 				  prior.Completed == timedOut.Completed && CommandHistory(serial).size() == 2,
 			  "late acknowledgement must leave the prior timeout intact");
+	}
+
+	void TestMduConfigureLifecycle(Gateway &gateway) {
+		const std::string serial = "020000000199";
+		CreateDevice(serial);
+		auto connection = gateway.Connect(serial, Send::Confirm, "");
+
+		auto runConfigure = [&](const std::string &query,
+								const std::function<std::string(const Frame &)> &makeReply) {
+			const auto frameIndex = connection->FrameCount();
+			HttpResponse resp{};
+			Worker post([&] {
+				resp = Post(serial, "configure", ScheduledOptions + When(0), query);
+			});
+			const auto frame = connection->WaitForFrame(frameIndex);
+			const auto targetUUID = frame.payload->getObject("params")->getValue<std::uint64_t>("uuid");
+			connection->Respond(frame, makeReply(frame));
+			post.Finish();
+			return std::pair{resp, targetUUID};
+		};
+
+		// 1. error == 0 promotes Devices and completes command.
+		const auto [okResp, okUUID] = runConfigure("", [](const Frame &f) { return ConfigureReply(f, 0, "Applied"); });
+		Check(okResp.status == OK && okResp.body->getValue<std::string>("status") == "completed" &&
+				  okResp.body->getValue<std::uint64_t>("errorCode") == 0 &&
+				  DeviceRecord(serial).UUID == okUUID && DeviceRecord(serial).pendingUUID == 0,
+			  "error==0 configure must complete and promote Devices");
+
+		// 2. Single-winner transition guard: re-running CompleteConfigureRecord must not overwrite.
+		const auto okCmdUUID = okResp.body->getValue<std::string>("UUID");
+		bool transitioned = true;
+		Check(StorageService()->CompleteConfigureRecord(okCmdUUID, Utils::Now() + 5, 2, "late", "{}",
+														"failed", 1.0, transitioned) &&
+				  !transitioned && CommandRecord(okCmdUUID).Status == "completed" &&
+				  CommandRecord(okCmdUUID).ErrorCode == 0,
+			  "CompleteConfigureRecord must not overwrite a terminal configure record");
+
+		// 3. error == 2 (non-strict) keeps HTTP 200 completed with ErrorCode=2 and clears pending without promoting.
+		const auto prevUUID = DeviceRecord(serial).UUID;
+		const auto [rejResp, rejUUID] = runConfigure("", [](const Frame &f) { return ConfigureReply(f, 2, "Rejected"); });
+		Check(rejUUID != prevUUID && rejResp.status == OK &&
+				  rejResp.body->getValue<std::string>("status") == "completed" &&
+				  rejResp.body->getValue<std::uint64_t>("errorCode") == 2 &&
+				  DeviceRecord(serial).UUID == prevUUID && DeviceRecord(serial).pendingUUID == 0,
+			  "error==2 configure must clear pending without promoting Devices");
+
+		// 4. error == 1 with ?strict=true returns HTTP 400 failed but still promotes Devices.
+		const auto [strictResp, strictUUID] =
+			runConfigure("?strict=true", [](const Frame &f) { return ConfigureReply(f, 1, "Partial"); });
+		Check(strictResp.status == BadRequest &&
+				  strictResp.body->getValue<std::string>("status") == "failed" &&
+				  strictResp.body->getValue<std::uint64_t>("errorCode") == 1 &&
+				  DeviceRecord(serial).UUID == strictUUID && DeviceRecord(serial).pendingUUID == 0,
+			  "strict error==1 configure must return 400 failed while promoting Devices");
+
+		// 5. Identity mismatch (wrong uuid with error==0) fails closed without promoting Devices.
+		const auto beforeMismatch = DeviceRecord(serial).UUID;
+		const auto [mismatchResp, mismatchUUID] = runConfigure("", [](const Frame &f) {
+			const auto params = f.payload->getObject("params");
+			const auto s = params->getValue<std::string>("serial");
+			const auto u = params->getValue<std::uint64_t>("uuid") - 1;
+			return R"({"result":{"serial":")" + s + R"(","uuid":)" + std::to_string(u) +
+				   R"(,"status":{"error":0,"text":"ok"}}})";
+		});
+		Check(mismatchUUID != beforeMismatch &&
+				  mismatchResp.body->getValue<std::string>("status") == "failed" &&
+				  mismatchResp.body->getValue<std::uint64_t>("errorCode") == 1 &&
+				  DeviceRecord(serial).UUID == beforeMismatch && DeviceRecord(serial).pendingUUID == 0,
+			  "mismatched uuid configure reply must fail closed and clear pending");
+
+		// 6. Top-level JSON-RPC error fails closed without promoting Devices.
+		const auto beforeRpcErr = DeviceRecord(serial).UUID;
+		const auto [rpcErrResp, rpcErrUUID] = runConfigure("", [](const Frame &) {
+			return R"({"error":{"code":-32602,"message":"Invalid params"}})";
+		});
+		Check(rpcErrUUID != beforeRpcErr &&
+				  rpcErrResp.body->getValue<std::string>("status") == "failed" &&
+				  rpcErrResp.body->getValue<std::uint64_t>("errorCode") == 1 &&
+				  rpcErrResp.body->getValue<std::string>("errorText").find("Invalid params") != std::string::npos &&
+				  DeviceRecord(serial).UUID == beforeRpcErr && DeviceRecord(serial).pendingUUID == 0,
+			  "top-level JSON-RPC error must fail closed with sanitized errorText");
+
+		// 7. SetCommandTimedOut on dispatched configure transitions once and preserves Executed.
+		GWObjects::CommandDetails queued;
+		queued.UUID = MicroServiceCreateUUID();
+		queued.SerialNumber = serial;
+		queued.Command = uCentralProtocol::CONFIGURE;
+		queued.SubmittedBy = "test";
+		Poco::JSON::Object params;
+		Check(StorageService()->QueueConfigureCommand(queued, R"({"uuid":1})", params) &&
+				  StorageService()->StartConfigureDispatch(queued.UUID),
+			  "could not stage configure for timeout test");
+		StorageService()->MarkConfigureSent(queued.UUID);
+		const auto beforeTimeout = CommandRecord(queued.UUID);
+		Check(StorageService()->SetCommandTimedOut(queued.UUID), "SetCommandTimedOut failed");
+		const auto afterTimeout = CommandRecord(queued.UUID);
+		Check(afterTimeout.Status == "timedout" && afterTimeout.Executed == beforeTimeout.Executed &&
+				  afterTimeout.Completed > 0,
+			  "SetCommandTimedOut must transition configure to timedout preserving Executed");
+		Check(StorageService()->SetCommandTimedOut(queued.UUID) &&
+				  CommandRecord(queued.UUID).Completed == afterTimeout.Completed,
+			  "SetCommandTimedOut must be idempotent for already-timedout configure");
 	}
 
 	void TestPersistenceFailurePreservesAck(Gateway &gateway, const std::string &dbPath) {
@@ -2025,6 +2145,7 @@ int main(int argc, char **argv) {
 		TestOverlappingRequests(gateway);
 		TestAcknowledgementTimeout(gateway);
 		TestPersistenceFailurePreservesAck(gateway, dbPath);
+		TestMduConfigureLifecycle(gateway);
 	} catch (const Poco::Exception &e) {
 		std::cerr << e.displayText() << '\n';
 		return 1;
