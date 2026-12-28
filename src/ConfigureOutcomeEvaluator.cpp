@@ -28,6 +28,17 @@ namespace OpenWifi {
 		constexpr std::size_t kMaxRejectedItems = 32;
 		constexpr std::size_t kMaxRejectedFieldLen = 256;
 
+		void TruncateUtf8(std::string &Text, std::size_t MaxBytes) {
+			if (Text.size() <= MaxBytes) {
+				return;
+			}
+			std::size_t Cut = MaxBytes;
+			while (Cut > 0 && (static_cast<unsigned char>(Text[Cut]) & 0xC0) == 0x80) {
+				--Cut;
+			}
+			Text.resize(Cut);
+		}
+
 		std::string CollapseControlChars(const std::string &Input) {
 			std::string Out;
 			Out.reserve(Input.size());
@@ -150,9 +161,7 @@ namespace OpenWifi {
 				return "[REDACTED_SENSITIVE_PARAMETER]";
 			}
 			Clean = RedactSensitiveFragments(Clean);
-			if (Clean.size() > kMaxRejectedFieldLen) {
-				Clean.resize(kMaxRejectedFieldLen);
-			}
+			TruncateUtf8(Clean, kMaxRejectedFieldLen);
 			return Clean;
 		}
 
@@ -219,7 +228,7 @@ namespace OpenWifi {
 				}
 				Summary += Part;
 				if (Summary.size() >= 512) {
-					Summary.resize(512);
+					TruncateUtf8(Summary, 512);
 					break;
 				}
 			}
@@ -242,9 +251,7 @@ namespace OpenWifi {
 			} else {
 				Combined = FallbackText;
 			}
-			if (Combined.size() > 512) {
-				Combined.resize(512);
-			}
+			TruncateUtf8(Combined, 512);
 			return Combined;
 		}
 
@@ -321,9 +328,7 @@ namespace OpenWifi {
 
 	std::string SanitizeConfigureMessageText(const std::string &Input, std::size_t MaxLen) {
 		std::string Clean = RedactSensitiveFragments(CollapseControlChars(Input));
-		if (Clean.size() > MaxLen) {
-			Clean.resize(MaxLen);
-		}
+		TruncateUtf8(Clean, MaxLen);
 		return Clean;
 	}
 

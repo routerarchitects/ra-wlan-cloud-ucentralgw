@@ -85,11 +85,48 @@ namespace OpenWifi {
 									CompleteTelemetryCommand(RPC->second, Payload,
 															 rpc_execution_time);
 								} else if (RPC->second.Command == APCommands::Commands::configure) {
-									CommandInfo CmdCopy = std::move(RPC->second);
-									OutStandingRequests_.erase(RPC);
-									Lock.unlock();
-									CompleteConfigureCommand(std::move(CmdCopy), Payload,
-															 rpc_execution_time);
+									auto Waiter = RPC->second.rpc_entry;
+									PendingConfigureKafkaOutcome PendingKafka;
+									struct ConfigureCleanupGuard {
+										std::unique_lock<std::mutex> &Lock;
+										std::map<std::uint64_t, CommandInfo> &Requests;
+										std::uint64_t RequestId;
+										std::shared_ptr<promise_type_t> Waiter;
+										Poco::JSON::Object::Ptr Reply;
+										bool Erased = false;
+										void ReleaseAndUnlock() {
+											if (!Erased) {
+												Requests.erase(RequestId);
+												Erased = true;
+											}
+											if (Lock.owns_lock()) {
+												Lock.unlock();
+											}
+										}
+										~ConfigureCleanupGuard() {
+											ReleaseAndUnlock();
+											if (Waiter) {
+												try {
+													Waiter->set_value(Reply);
+												} catch (...) {
+												}
+											}
+										}
+									} Cleanup{Lock, OutStandingRequests_, ID, Waiter, Payload};
+
+									CompleteConfigureCommand(RPC->second, Payload,
+															 rpc_execution_time, PendingKafka);
+									Cleanup.ReleaseAndUnlock();
+									if (PendingKafka.ShouldEmit) {
+										if (OnBeforeConfigureKafkaForTest_) {
+											OnBeforeConfigureKafkaForTest_();
+										}
+										EmitConfigureOutcomeKafkaEvent(
+											PendingKafka.SerialNumber, PendingKafka.Timestamp,
+											PendingKafka.CommandUUID,
+											PendingKafka.ConfigurationUUID, PendingKafka.Decision,
+											PendingKafka.Config);
+									}
 								} else {
 									StorageService()->CommandCompleted(RPC->second.UUID, Payload,
 																	   rpc_execution_time, true);
@@ -134,17 +171,10 @@ namespace OpenWifi {
 	}
 
 	bool CommandManager::CompleteConfigureCommand(
-		CommandInfo Command, const Poco::JSON::Object::Ptr &Payload,
-		std::chrono::duration<double, std::milli> rpc_execution_time) {
-		struct PromiseWakeGuard {
-			std::shared_ptr<promise_type_t> Promise;
-			Poco::JSON::Object::Ptr Reply;
-			~PromiseWakeGuard() {
-				if (Promise) {
-					Promise->set_value(Reply);
-				}
-			}
-		} WakeGuard{Command.rpc_entry, Payload};
+		const CommandInfo &Command, const Poco::JSON::Object::Ptr &Payload,
+		std::chrono::duration<double, std::milli> rpc_execution_time,
+		PendingConfigureKafkaOutcome &PendingKafka) {
+		PendingKafka = PendingConfigureKafkaOutcome{};
 
 		const std::string SerialStr = Utils::IntToSerialNumber(Command.SerialNumber);
 		GWObjects::CommandDetails Cmd;
@@ -210,13 +240,22 @@ namespace OpenWifi {
 			return true;
 		}
 
+		if (OnBeforeConfigureResolveForTest_) {
+			OnBeforeConfigureResolveForTest_();
+		}
+
 		const bool Applied = Decision.ValidEnvelopeAndIdentity && !Decision.ShouldRollbackDevices;
 		StorageService()->ResolveConfigureAcknowledgement(
 			Cmd.SerialNumber, Command.UUID, Meta.ConfigurationUUID, Applied,
 			Decision.ValidEnvelopeAndIdentity);
 
-		EmitConfigureOutcomeKafkaEvent(Cmd.SerialNumber, Now, Command.UUID, Meta.ConfigurationUUID,
-									   Decision, Decision.CanonicalSuccess ? Meta.Config : nullptr);
+		PendingKafka.ShouldEmit = true;
+		PendingKafka.SerialNumber = Cmd.SerialNumber;
+		PendingKafka.Timestamp = Now;
+		PendingKafka.CommandUUID = Command.UUID;
+		PendingKafka.ConfigurationUUID = Meta.ConfigurationUUID;
+		PendingKafka.Decision = std::move(Decision);
+		PendingKafka.Config = PendingKafka.Decision.CanonicalSuccess ? Meta.Config : nullptr;
 		return true;
 	}
 

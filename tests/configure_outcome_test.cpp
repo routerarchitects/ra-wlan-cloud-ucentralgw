@@ -34,6 +34,43 @@ namespace {
 		Poco::JSON::Parser P;
 		return P.parse(Text).extract<Poco::JSON::Object::Ptr>();
 	}
+
+	bool IsValidUtf8(const std::string &S) {
+		std::size_t i = 0;
+		while (i < S.size()) {
+			const unsigned char b0 = static_cast<unsigned char>(S[i]);
+			if (b0 <= 0x7F) {
+				++i;
+			} else if ((b0 & 0xE0) == 0xC0) {
+				if (i + 1 >= S.size() || b0 < 0xC2 ||
+					(static_cast<unsigned char>(S[i + 1]) & 0xC0) != 0x80)
+					return false;
+				i += 2;
+			} else if ((b0 & 0xF0) == 0xE0) {
+				if (i + 2 >= S.size())
+					return false;
+				const unsigned char b1 = static_cast<unsigned char>(S[i + 1]);
+				const unsigned char b2 = static_cast<unsigned char>(S[i + 2]);
+				if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 ||
+					(b0 == 0xE0 && b1 < 0xA0) || (b0 == 0xED && b1 >= 0xA0))
+					return false;
+				i += 3;
+			} else if ((b0 & 0xF8) == 0xF0) {
+				if (i + 3 >= S.size())
+					return false;
+				const unsigned char b1 = static_cast<unsigned char>(S[i + 1]);
+				const unsigned char b2 = static_cast<unsigned char>(S[i + 2]);
+				const unsigned char b3 = static_cast<unsigned char>(S[i + 3]);
+				if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 ||
+					(b0 == 0xF0 && b1 < 0x90) || (b0 == 0xF4 && b1 >= 0x90) || b0 > 0xF4)
+					return false;
+				i += 4;
+			} else {
+				return false;
+			}
+		}
+		return true;
+	}
 } // namespace
 
 int main() {
@@ -221,6 +258,78 @@ int main() {
 		const std::string PemRedacted =
 			SanitizeConfigureMessageText("-----BEGIN RSA PRIVATE KEY-----\nMIIEow...");
 		assert(PemRedacted == "[REDACTED]");
+	}
+
+	// 9. F17: UTF-8-safe truncation at 256-byte and 512-byte boundaries
+	{
+		const std::string EAcute = "\xC3\xA9";   // 2 bytes
+		const std::string Rupee = "\xE2\x82\xB9"; // 3 bytes
+		const std::string Emoji = "\xF0\x9F\x98\x80"; // 4 bytes
+
+		// Shorter than limit -> intact
+		assert(SanitizeConfigureMessageText("ok " + Rupee, 512) == "ok " + Rupee);
+
+		// 512-byte exact fits
+		const std::string Exact2 = std::string(510, 'a') + EAcute;
+		assert(SanitizeConfigureMessageText(Exact2, 512).size() == 512);
+		assert(SanitizeConfigureMessageText(Exact2, 512) == Exact2);
+
+		const std::string Exact3 = std::string(509, 'a') + Rupee;
+		assert(SanitizeConfigureMessageText(Exact3, 512).size() == 512);
+		assert(SanitizeConfigureMessageText(Exact3, 512) == Exact3);
+
+		const std::string Exact4 = std::string(508, 'a') + Emoji;
+		assert(SanitizeConfigureMessageText(Exact4, 512).size() == 512);
+		assert(SanitizeConfigureMessageText(Exact4, 512) == Exact4);
+
+		// Every cut inside 2-, 3-, and 4-byte characters at 512
+		assert(SanitizeConfigureMessageText(std::string(511, 'a') + EAcute, 512) ==
+			   std::string(511, 'a'));
+		assert(SanitizeConfigureMessageText(std::string(510, 'a') + Rupee, 512) ==
+			   std::string(510, 'a'));
+		assert(SanitizeConfigureMessageText(std::string(511, 'a') + Rupee, 512) ==
+			   std::string(511, 'a'));
+		for (std::size_t pad : {509U, 510U, 511U}) {
+			auto Out = SanitizeConfigureMessageText(std::string(pad, 'a') + Emoji, 512);
+			assert(Out == std::string(pad, 'a'));
+			assert(IsValidUtf8(Out));
+		}
+
+		// 256-byte limit for parameter/reason
+		assert(SanitizeConfigureMessageText(std::string(254, 'b') + EAcute, 256).size() == 256);
+		assert(SanitizeConfigureMessageText(std::string(255, 'b') + Rupee, 256) ==
+			   std::string(255, 'b'));
+		assert(SanitizeConfigureMessageText(std::string(253, 'b') + Emoji, 256) ==
+			   std::string(253, 'b'));
+
+		// Parameter + reason + multiple rejected items + status.text aggregation
+		Poco::JSON::Object::Ptr Reply(new Poco::JSON::Object);
+		Poco::JSON::Object::Ptr Result(new Poco::JSON::Object);
+		Poco::JSON::Object::Ptr Status(new Poco::JSON::Object);
+		Poco::JSON::Array::Ptr Rejected(new Poco::JSON::Array);
+		for (int idx = 0; idx < 4; ++idx) {
+			Poco::JSON::Object::Ptr Item(new Poco::JSON::Object);
+			Item->set("parameter", std::string(255, 'p') + Rupee);
+			Item->set("reason", std::string(254, 'r') + Emoji);
+			Rejected->add(Item);
+		}
+		Status->set("error", 2);
+		Status->set("text", std::string(100, 's') + Rupee);
+		Status->set("rejected", Rejected);
+		Result->set("serial", "001122334455");
+		Result->set("uuid", 2001);
+		Result->set("status", Status);
+		Reply->set("result", Result);
+
+		ConfigureOutcomeDecision Decision;
+		EvaluateConfigureReply("001122334455", 2001, Reply, false, Decision);
+		assert(Decision.Rejected.size() == 4);
+		for (const auto &Item : Decision.Rejected) {
+			assert(Item.parameter.size() <= 256 && IsValidUtf8(Item.parameter));
+			assert(Item.reason.size() <= 256 && IsValidUtf8(Item.reason));
+		}
+		assert(Decision.SanitizedErrorText.size() <= 512);
+		assert(IsValidUtf8(Decision.SanitizedErrorText));
 	}
 
 	std::cout << "configure_outcome_test passed all assertions" << std::endl;

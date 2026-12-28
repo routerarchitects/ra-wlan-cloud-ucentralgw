@@ -31,6 +31,7 @@
 #include "fmt/format.h"
 #include "framework/SubSystemServer.h"
 
+#include "ConfigureOutcomeEvaluator.h"
 #include "RESTObjects/RESTAPI_GWobjects.h"
 
 namespace OpenWifi {
@@ -190,6 +191,13 @@ namespace OpenWifi {
 
 		bool FireAndForget(const std::string &SerialNumber, const std::string &Method,
 						   const Poco::JSON::Object &Params);
+
+		void SetConfigureResolveHookForTest(std::function<void()> Hook) {
+			OnBeforeConfigureResolveForTest_ = std::move(Hook);
+		}
+		void SetConfigureKafkaHookForTest(std::function<void()> Hook) {
+			OnBeforeConfigureKafkaForTest_ = std::move(Hook);
+		}
 	  private:
 		struct ReservedCommand {
 			std::string UUID;
@@ -232,12 +240,27 @@ namespace OpenWifi {
 		bool FindRunningCommand(std::uint64_t SerialNumber, std::string &UUID,
 								APCommands::Commands &Command) const;
 
+		struct PendingConfigureKafkaOutcome {
+			bool ShouldEmit = false;
+			std::string SerialNumber;
+			std::uint64_t Timestamp = 0;
+			std::string CommandUUID;
+			std::uint64_t ConfigurationUUID = 0;
+			ConfigureOutcomeDecision Decision;
+			Poco::JSON::Object::Ptr Config;
+		};
+
+		std::function<void()> OnBeforeConfigureResolveForTest_;
+		std::function<void()> OnBeforeConfigureKafkaForTest_;
+
 		bool CompleteScriptCommand(CommandInfo &Command, const Poco::JSON::Object::Ptr &Payload,
 								   std::chrono::duration<double, std::milli> rpc_execution_time);
 		bool CompleteTelemetryCommand(CommandInfo &Command, const Poco::JSON::Object::Ptr &Payload,
 									  std::chrono::duration<double, std::milli> rpc_execution_time);
-		bool CompleteConfigureCommand(CommandInfo Command, const Poco::JSON::Object::Ptr &Payload,
-									  std::chrono::duration<double, std::milli> rpc_execution_time);
+		bool CompleteConfigureCommand(const CommandInfo &Command,
+									  const Poco::JSON::Object::Ptr &Payload,
+									  std::chrono::duration<double, std::milli> rpc_execution_time,
+									  PendingConfigureKafkaOutcome &PendingKafka);
 
 		CommandManager() noexcept
 			: SubSystemServer("CommandManager", "CMD-MGR", "command.manager") {}

@@ -2086,6 +2086,149 @@ namespace {
 		const auto upgAfter = CommandRecord(upgCmd.UUID);
 		Check(upgAfter.Status == "executed" && upgAfter.Completed == 0,
 			  "queued upgrade receiving top-level JSON-RPC error must not be marked completed");
+
+		// 12. F14: Lock held through ResolveConfigureAcknowledgement prevents B from racing A;
+		//     then B rejects and Devices stays at A's UUID. Also verify upgrade waits for A.
+		{
+			std::string f14Serial = "020000000202";
+			CreateDevice(f14Serial);
+			auto f14Conn = gateway.Connect(f14Serial, Send::Manual, "");
+			GWObjects::CommandDetails cmdA;
+			cmdA.UUID = MicroServiceCreateUUID();
+			cmdA.SerialNumber = f14Serial;
+			cmdA.Command = uCentralProtocol::CONFIGURE;
+			cmdA.SubmittedBy = "test";
+			Poco::JSON::Object paramsA;
+			Check(StorageService()->QueueConfigureCommand(cmdA, R"({"uuid":1})", paramsA),
+				  "could not queue configure A");
+			RunScheduler(); // Dispatches A and releases scheduler's CommandReservation
+			const auto frameA = f14Conn->WaitForFrame(0);
+			const auto uuidA =
+				frameA.payload->getObject("params")->getValue<std::uint64_t>("uuid");
+
+			Poco::Event reachedResolve;
+			Poco::Event releaseResolve;
+			CommandManager()->SetConfigureResolveHookForTest([&] {
+				reachedResolve.set();
+				Check(releaseResolve.tryWait(5000), "F14 resolve hook timed out");
+			});
+
+			f14Conn->Respond(frameA, ConfigureReply(frameA, 0, "Applied A"));
+			Check(reachedResolve.tryWait(5000), "configure A did not reach resolve hook");
+			Check(CommandRecord(cmdA.UUID).Status == "completed" &&
+					  DeviceRecord(f14Serial).pendingUUID == uuidA,
+				  "A must commit CommandList before resolving Devices while holding lock");
+
+			HttpResponse respB{};
+			Worker postB([&] {
+				respB = Post(f14Serial, "configure", ConfigureOptions + When(0));
+			});
+			HttpResponse respUpg{};
+			Worker postUpg([&] { respUpg = Upgrade(f14Serial, OnlineOnly); });
+			Poco::Thread::sleep(100);
+			// Neither B nor upgrade may have staged/sent while A holds LocalMutex_.
+			Check(f14Conn->FrameCount() == 1 && DeviceRecord(f14Serial).pendingUUID == uuidA,
+				  "concurrent B/upgrade must block while A is finalizing");
+
+			releaseResolve.set();
+			CommandManager()->SetConfigureResolveHookForTest(nullptr);
+
+			// Both postB and postUpg now proceed; reply to whichever frames arrive.
+			const auto frame1 = f14Conn->WaitForFrame(1);
+			const auto method1 = frame1.payload->getValue<std::string>("method");
+			if (method1 == "configure") {
+				f14Conn->Respond(frame1, ConfigureReply(frame1, 2, "Rejected B"));
+				postB.Finish();
+				// If upgrade raced after B or got busy (1145), handle frame 2 if sent
+				if (f14Conn->FrameCount() > 2) {
+					f14Conn->Respond(f14Conn->WaitForFrame(2));
+				}
+				postUpg.Finish();
+			} else {
+				f14Conn->Respond(frame1);
+				postUpg.Finish();
+				if (f14Conn->FrameCount() > 2) {
+					const auto frame2 = f14Conn->WaitForFrame(2);
+					f14Conn->Respond(frame2, ConfigureReply(frame2, 2, "Rejected B"));
+				}
+				postB.Finish();
+			}
+			Check(DeviceRecord(f14Serial).UUID == uuidA && DeviceRecord(f14Serial).pendingUUID == 0,
+				  "Devices.UUID must remain at A's UUID after B rejects");
+		}
+
+		// 13. F14: Kafka publication runs AFTER unlocking LocalMutex_ (another device can reserve).
+		{
+			std::string s1 = "020000000203";
+			std::string s2 = "020000000204";
+			CreateDevice(s1);
+			CreateDevice(s2);
+			auto c1 = gateway.Connect(s1, Send::Manual, "");
+
+			Poco::Event reachedKafka;
+			Poco::Event releaseKafka;
+			CommandManager()->SetConfigureKafkaHookForTest([&] {
+				reachedKafka.set();
+				Check(releaseKafka.tryWait(5000), "F14 kafka hook timed out");
+			});
+
+			HttpResponse r1{};
+			Worker p1([&] { r1 = Post(s1, "configure", ConfigureOptions + When(0)); });
+			const auto f1 = c1->WaitForFrame(0);
+			c1->Respond(f1, ConfigureReply(f1, 0, "Applied"));
+			Check(reachedKafka.tryWait(5000), "configure did not reach Kafka hook");
+
+			std::string busy2;
+			APCommands::Commands busyCmd2 = APCommands::Commands::unknown;
+			auto res2 = CommandManager()->ReserveCommand(
+				s2, "other-dev-cmd", APCommands::Commands::configure, busy2, busyCmd2);
+			Check(static_cast<bool>(res2),
+				  "another device must acquire LocalMutex_ while Kafka publication is paused");
+
+			releaseKafka.set();
+			CommandManager()->SetConfigureKafkaHookForTest(nullptr);
+			p1.Finish();
+			Check(r1.status == OK && r1.body->getValue<std::string>("status") == "completed",
+				  "configure must complete cleanly after Kafka hook resumes");
+		}
+
+		// 14. F17: Boundary-crossing UTF-8 diagnostics on error=1 and error=2 persist valid UTF-8.
+		{
+			std::string f17Serial = "020000000205";
+			CreateDevice(f17Serial);
+			auto f17Conn = gateway.Connect(f17Serial, Send::Manual, "");
+			auto runF17Configure = [&](int errCode, const std::string &msg) {
+				const auto idx = f17Conn->FrameCount();
+				HttpResponse resp{};
+				Worker post([&] {
+					resp = Post(f17Serial, "configure", ConfigureOptions + When(0));
+				});
+				const auto frame = f17Conn->WaitForFrame(idx);
+				const auto uuid =
+					frame.payload->getObject("params")->getValue<std::uint64_t>("uuid");
+				f17Conn->Respond(frame, ConfigureReply(frame, errCode, msg));
+				post.Finish();
+				return std::pair{resp, uuid};
+			};
+
+			const std::string rupee = "\xE2\x82\xB9";
+			const std::string boundaryMsg = std::string(511, 'x') + rupee;
+			const auto [e1Resp, e1UUID] = runF17Configure(1, boundaryMsg);
+			Check(e1Resp.status == OK && e1Resp.body->getValue<std::uint64_t>("errorCode") == 1 &&
+					  e1Resp.body->getValue<std::string>("errorText") == std::string(511, 'x') &&
+					  DeviceRecord(f17Serial).UUID == e1UUID &&
+					  DeviceRecord(f17Serial).pendingUUID == 0,
+				  "error==1 with boundary UTF-8 must truncate cleanly and promote Devices");
+
+			const auto beforeE2 = DeviceRecord(f17Serial).UUID;
+			const auto [e2Resp, e2UUID] = runF17Configure(2, boundaryMsg);
+			Check(e2UUID != beforeE2 && e2Resp.status == OK &&
+					  e2Resp.body->getValue<std::uint64_t>("errorCode") == 2 &&
+					  e2Resp.body->getValue<std::string>("errorText") == std::string(511, 'x') &&
+					  DeviceRecord(f17Serial).UUID == beforeE2 &&
+					  DeviceRecord(f17Serial).pendingUUID == 0,
+				  "error==2 with boundary UTF-8 must truncate cleanly without promoting Devices");
+		}
 	}
 
 	void TestPersistenceFailurePreservesAck(Gateway &gateway, const std::string &dbPath) {
