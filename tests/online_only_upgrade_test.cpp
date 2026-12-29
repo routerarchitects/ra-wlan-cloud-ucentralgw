@@ -35,6 +35,7 @@
 #include "GWKafkaEvents.h"
 #include "RESTAPI/RESTAPI_RPC.h"
 #include "RESTAPI/RESTAPI_command.h"
+#include "framework/ConfigurationValidator.h"
 #include "RESTAPI/RESTAPI_commands.h"
 #include "RESTAPI/RESTAPI_device_commandHandler.h"
 #include "StorageService.h"
@@ -2323,9 +2324,14 @@ namespace {
 			runPausedKafkaSync(0, "Applied", true);
 			runPausedKafkaSync(2, "Rejected", false);
 
-			// Strict ?strict=true error == 2 through RESTAPI_RPC::WaitForCommand: HTTP 400 failed,
-			// errorCode=2 while Kafka is still paused.
+			// Strict ?strict=true error == 2 through the normal Post() HTTP handler:
+			// HTTP 400 failed, errorCode=2 while Kafka is still paused.
 			{
+				ConfigurationValidator()->Start();
+				struct ValidatorGuard {
+					~ValidatorGuard() { ConfigurationValidator()->Stop(); }
+				} valGuard;
+
 				auto state = std::make_shared<KafkaPauseState>();
 				KafkaHookGuard kGuard{state};
 				CommandManager()->SetConfigureKafkaHookForTest([state] {
@@ -2339,53 +2345,44 @@ namespace {
 					state->Done.set();
 				});
 
-				GWObjects::CommandDetails strictCmd;
-				strictCmd.UUID = MicroServiceCreateUUID();
-				strictCmd.SerialNumber = s1;
-				strictCmd.Command = uCentralProtocol::CONFIGURE;
-				strictCmd.SubmittedBy = "test";
-				Poco::JSON::Object strictParams;
-				Check(StorageService()->QueueConfigureCommand(strictCmd, R"({"uuid":1})",
-															  strictParams),
-					  "could not stage strict configure for F26/F29");
-
-				struct StrictTestHandler final : public RESTAPI_device_commandHandler {
-					using RESTAPI_device_commandHandler::RESTAPI_device_commandHandler;
-					void SetStrict() { Parameters_.emplace_back("strict", "true"); }
-				};
-				Test::MockHTTPServerResponse rawResp;
-				Test::MockHTTPServerRequest rawReq(rawResp, "{}");
-				rawReq.setMethod(Poco::Net::HTTPRequest::HTTP_POST);
-				rawReq.setURI("/api/v1/device/" + s1 + "/configure?strict=true");
-				RESTAPIHandler::BindingMap bindings;
-				RESTAPIHandler::ParseBindings(
-					"/api/v1/device/" + s1 + "/configure",
-					RESTAPI_device_commandHandler::PathName(), bindings);
-				RESTAPI_GenericServerAccounting accounting;
-				StrictTestHandler strictHandler(bindings, Poco::Logger::root(), accounting, 1,
-												true);
-				strictHandler.SetStrict();
+				const std::string validStrictCfg =
+					R"({"uuid":1,"interfaces":[{"name":"WAN","role":"upstream","ethernet":[{"select-ports":["WAN*"]}],"ipv4":{"addressing":"dynamic"}},{"name":"LAN","role":"downstream","ethernet":[{"select-ports":["LAN*"]}],"ipv4":{"addressing":"static","subnet":"192.168.1.1/24","dhcp":{"lease-first":10,"lease-count":100,"lease-time":"6h"}}}],"metrics":{"health":{"interval":120},"statistics":{"interval":60,"types":["ssids","lldp","clients"]}},"radios":[{"band":"2G","channel":"auto","channel-mode":"HE","country":"CA"}],"services":{"ssh":{"port":22}}})";
+				Poco::JSON::Object strictBodyWrap;
+				strictBodyWrap.set("UUID", 1);
+				strictBodyWrap.set("configuration", validStrictCfg);
+				std::ostringstream strictWrapOs;
+				strictBodyWrap.stringify(strictWrapOs);
+				const auto wrapStr = strictWrapOs.str();
+				// Trim outer '{' and '}' to match Post() options format
+				const std::string strictOptions =
+					"," + wrapStr.substr(1, wrapStr.size() - 2);
 
 				const auto idx = c1->FrameCount();
-				const auto beforeStrict = DeviceRecord(s1).UUID;
+				const auto beforeDev = DeviceRecord(s1);
+				HttpResponse strictResp{};
 				Worker strictWorker([&] {
-					RESTAPI_RPC::WaitForCommand(
-						CommandManager()->Next_RPC_ID(), APCommands::Commands::configure, true,
-						strictCmd, strictParams, rawReq, rawResp, 5000ms, nullptr, &strictHandler,
-						Poco::Logger::root());
+					strictResp = Post(s1, "configure", strictOptions + When(0), "?strict=true");
 				});
 				const auto frame = c1->WaitForFrame(idx);
 				c1->Respond(frame, ConfigureReply(frame, 2, "Strict reject"));
 				Check(state->Reached.tryWait(5000), "strict configure did not reach Kafka hook");
 				strictWorker.Finish();
 
-				const auto strictJson = Parse(rawResp.Body());
-				Check(rawResp.getStatus() == BadRequest &&
-						  strictJson->getValue<std::string>("status") == "failed" &&
-						  strictJson->getValue<std::uint64_t>("errorCode") == 2 &&
-						  DeviceRecord(s1).UUID == beforeStrict &&
-						  DeviceRecord(s1).pendingUUID == 0,
+				Check(!state->Completed.load(std::memory_order_acquire),
+					  "Kafka publication finished before strict HTTP assertions");
+				Check(strictResp.status == BadRequest &&
+						  strictResp.body->getValue<std::string>("status") == "failed" &&
+						  strictResp.body->getValue<std::uint64_t>("errorCode") == 2,
 					  "strict ?strict=true error=2 must return HTTP 400 failed before Kafka releases");
+				const auto strictCmdUUID = strictResp.body->getValue<std::string>("UUID");
+				const auto strictRec = CommandRecord(strictCmdUUID);
+				const auto afterDev = DeviceRecord(s1);
+				Check(strictRec.Status == "failed" && strictRec.ErrorCode == 2 &&
+						  afterDev.UUID == beforeDev.UUID &&
+						  afterDev.Configuration == beforeDev.Configuration &&
+						  afterDev.pendingUUID == 0 && afterDev.pendingConfiguration.empty() &&
+						  afterDev.pendingConfigurationCmd.empty(),
+					  "strict ?strict=true error=2 must persist failed and clear pending without promoting");
 				state->Release.set();
 				Check(state->Done.tryWait(5000) && state->Completed.load(),
 					  "strict Kafka publication did not finish cleanly");
@@ -2494,6 +2491,19 @@ namespace {
 					}
 					return Out;
 				}
+				int CountLinesWithAll(const std::string &a, const std::string &b,
+									  const std::string &c) {
+					std::lock_guard L(M);
+					int count = 0;
+					for (const auto &Line : Lines) {
+						if (Line.find(a) != std::string::npos &&
+							Line.find(b) != std::string::npos &&
+							Line.find(c) != std::string::npos) {
+							++count;
+						}
+					}
+					return count;
+				}
 				void Clear() {
 					std::lock_guard L(M);
 					Lines.clear();
@@ -2599,19 +2609,16 @@ namespace {
 				  "Kafka enqueue exception must not crash or lose committed state");
 
 			const auto captured = capChannel->Joined();
+			const auto prepId = prepResp.body->getValue<std::string>("UUID");
+			const auto serId = serResp.body->getValue<std::string>("UUID");
+			const auto enqId = enqResp.body->getValue<std::string>("UUID");
 			Check(captured.find("SYNTHETIC_SECRET_MARKER_F27") == std::string::npos,
 				  "raw exception text must not leak into Kafka failure diagnostics");
-			Check(captured.find(f22Serial) != std::string::npos &&
-					  captured.find(prepResp.body->getValue<std::string>("UUID")) !=
-						  std::string::npos &&
-					  captured.find(serResp.body->getValue<std::string>("UUID")) !=
-						  std::string::npos &&
-					  captured.find(enqResp.body->getValue<std::string>("UUID")) !=
-						  std::string::npos &&
-					  captured.find("prepare") != std::string::npos &&
-					  captured.find("serialize") != std::string::npos &&
-					  captured.find("enqueue") != std::string::npos,
-				  "safe Kafka failure log must include serial, each commandUUID, and stage");
+			Check(capChannel->CountLinesWithAll(f22Serial, prepId, "prepare") == 1 &&
+					  capChannel->CountLinesWithAll(f22Serial, serId, "serialize") == 1 &&
+					  capChannel->CountLinesWithAll(f22Serial, enqId, "enqueue") == 1 &&
+					  capChannel->CountLinesWithAll(f22Serial, prepId, "serialize") == 0,
+				  "each Kafka failure record must match its own serial, commandUUID, and stage");
 
 			// Diagnostic logging failure itself must not escape or retry.
 			f29State->AllowStage.reset();
