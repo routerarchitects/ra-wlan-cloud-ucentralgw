@@ -94,6 +94,7 @@ namespace OpenWifi {
 
 	enum class ConfigureKafkaFailureStage { Prepare, Serialize, Enqueue };
 	void SetConfigureKafkaFailureHookForTest(std::function<void(ConfigureKafkaFailureStage)> Hook);
+	void SetConfigureKafkaLogHookForTest(std::function<void()> Hook);
 
 	void EmitConfigureOutcomeKafkaEvent(const std::string &serialNumber, std::uint64_t timestamp,
 										const std::string &commandUUID,

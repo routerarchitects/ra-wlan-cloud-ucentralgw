@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <future>
@@ -193,13 +194,23 @@ namespace OpenWifi {
 						   const Poco::JSON::Object &Params);
 
 		void SetConfigureResolveHookForTest(std::function<void()> Hook) {
+			std::lock_guard Lock(TestHookMutex_);
 			OnBeforeConfigureResolveForTest_ = std::move(Hook);
+			UpdateHasTestHooksLocked();
 		}
 		void SetConfigureKafkaHookForTest(std::function<void()> Hook) {
+			std::lock_guard Lock(TestHookMutex_);
 			OnBeforeConfigureKafkaForTest_ = std::move(Hook);
+			UpdateHasTestHooksLocked();
 		}
 		void SetReserveHookForTest(std::function<void(const std::string &)> Hook) {
+			std::lock_guard Lock(TestHookMutex_);
 			OnBeforeReserveForTest_ = std::move(Hook);
+			UpdateHasTestHooksLocked();
+		}
+		[[nodiscard]] bool IsLockedForTest() const {
+			std::unique_lock Lock(LocalMutex_, std::try_to_lock);
+			return !Lock.owns_lock();
 		}
 	  private:
 		struct ReservedCommand {
@@ -253,9 +264,18 @@ namespace OpenWifi {
 			Poco::JSON::Object::Ptr Config;
 		};
 
+		mutable std::mutex TestHookMutex_;
+		std::atomic_bool HasTestHooks_{false};
 		std::function<void()> OnBeforeConfigureResolveForTest_;
 		std::function<void()> OnBeforeConfigureKafkaForTest_;
 		std::function<void(const std::string &)> OnBeforeReserveForTest_;
+
+		void UpdateHasTestHooksLocked() {
+			HasTestHooks_.store(static_cast<bool>(OnBeforeConfigureResolveForTest_) ||
+									static_cast<bool>(OnBeforeConfigureKafkaForTest_) ||
+									static_cast<bool>(OnBeforeReserveForTest_),
+								std::memory_order_release);
+		}
 
 		bool CompleteScriptCommand(CommandInfo &Command, const Poco::JSON::Object::Ptr &Payload,
 								   std::chrono::duration<double, std::milli> rpc_execution_time);

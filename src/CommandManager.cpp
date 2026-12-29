@@ -103,23 +103,34 @@ namespace OpenWifi {
 												Lock.unlock();
 											}
 										}
-										~ConfigureCleanupGuard() {
-											ReleaseAndUnlock();
-											if (Waiter) {
+										void NotifyWaiter() {
+											if (auto W = std::exchange(Waiter, nullptr)) {
 												try {
-													Waiter->set_value(Reply);
+													W->set_value(Reply);
 												} catch (...) {
 												}
 											}
+										}
+										~ConfigureCleanupGuard() {
+											ReleaseAndUnlock();
+											NotifyWaiter();
 										}
 									} Cleanup{Lock, OutStandingRequests_, ID, Waiter, Payload};
 
 									CompleteConfigureCommand(RPC->second, Payload,
 															 rpc_execution_time, PendingKafka);
 									Cleanup.ReleaseAndUnlock();
+									Cleanup.NotifyWaiter();
 									if (PendingKafka.ShouldEmit) {
-										if (OnBeforeConfigureKafkaForTest_) {
-											OnBeforeConfigureKafkaForTest_();
+										if (HasTestHooks_.load(std::memory_order_acquire)) {
+											std::function<void()> KafkaHook;
+											{
+												std::lock_guard HookLock(TestHookMutex_);
+												KafkaHook = OnBeforeConfigureKafkaForTest_;
+											}
+											if (KafkaHook) {
+												KafkaHook();
+											}
 										}
 										EmitConfigureOutcomeKafkaEvent(
 											PendingKafka.SerialNumber, PendingKafka.Timestamp,
@@ -240,8 +251,15 @@ namespace OpenWifi {
 			return true;
 		}
 
-		if (OnBeforeConfigureResolveForTest_) {
-			OnBeforeConfigureResolveForTest_();
+		if (HasTestHooks_.load(std::memory_order_acquire)) {
+			std::function<void()> ResolveHook;
+			{
+				std::lock_guard HookLock(TestHookMutex_);
+				ResolveHook = OnBeforeConfigureResolveForTest_;
+			}
+			if (ResolveHook) {
+				ResolveHook();
+			}
 		}
 
 		const bool Applied = Decision.ValidEnvelopeAndIdentity && !Decision.ShouldRollbackDevices;
@@ -404,8 +422,15 @@ namespace OpenWifi {
 	CommandManager::CommandReservation CommandManager::ReserveCommand(
 		const std::string &SerialNumber, const std::string &UUID, APCommands::Commands Command,
 		std::string &BusyUUID, APCommands::Commands &BusyCommand) {
-		if (OnBeforeReserveForTest_) {
-			OnBeforeReserveForTest_(SerialNumber);
+		if (HasTestHooks_.load(std::memory_order_acquire)) {
+			std::function<void(const std::string &)> ReserveHook;
+			{
+				std::lock_guard HookLock(TestHookMutex_);
+				ReserveHook = OnBeforeReserveForTest_;
+			}
+			if (ReserveHook) {
+				ReserveHook(SerialNumber);
+			}
 		}
 		auto Serial = Utils::SerialNumberToInt(SerialNumber);
 		std::lock_guard Lock(LocalMutex_);

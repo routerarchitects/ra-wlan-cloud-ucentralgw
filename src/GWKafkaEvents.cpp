@@ -4,21 +4,69 @@
 
 #include "GWKafkaEvents.h"
 
+#include <atomic>
+#include <mutex>
+
 #include "fmt/format.h"
 #include "framework/MicroServiceFuncs.h"
 
 namespace OpenWifi {
 
 	namespace {
+		std::mutex GConfigureKafkaHookMutex;
+		std::atomic_bool GHasConfigureKafkaHooks{false};
 		std::function<void(ConfigureKafkaFailureStage)> GConfigureKafkaFailureHookForTest;
+		std::function<void()> GConfigureKafkaLogHookForTest;
+
+		void InvokeFailureHookForTest(ConfigureKafkaFailureStage Stage) {
+			if (!GHasConfigureKafkaHooks.load(std::memory_order_acquire)) {
+				return;
+			}
+			std::function<void(ConfigureKafkaFailureStage)> Hook;
+			{
+				std::lock_guard Lock(GConfigureKafkaHookMutex);
+				Hook = GConfigureKafkaFailureHookForTest;
+			}
+			if (Hook) {
+				Hook(Stage);
+			}
+		}
+
+		void InvokeLogHookForTest() {
+			if (!GHasConfigureKafkaHooks.load(std::memory_order_acquire)) {
+				return;
+			}
+			std::function<void()> Hook;
+			{
+				std::lock_guard Lock(GConfigureKafkaHookMutex);
+				Hook = GConfigureKafkaLogHookForTest;
+			}
+			if (Hook) {
+				Hook();
+			}
+		}
 
 		void LogConfigureKafkaFailure(const std::string &Serial, const std::string &CommandUUID,
-									  const char *Stage, const std::string &Reason) {
+									  const char *Stage, const char *Category) noexcept {
 			try {
+				InvokeLogHookForTest();
 				poco_warning(
 					KafkaManager()->Logger(),
-					fmt::format("CONFIG-KAFKA({}): Failed during {} stage for commandUUID={}: {}",
-								Serial, Stage, CommandUUID, Reason));
+					fmt::format("CONFIG-KAFKA({}): Failed during {} stage for commandUUID={} ({})",
+								Serial, Stage, CommandUUID, Category));
+			} catch (...) {
+			}
+		}
+
+		void LogConfigureKafkaFailure(std::uint64_t SerialNumber, const std::string &CommandUUID,
+									  const char *Stage, const char *Category) noexcept {
+			try {
+				InvokeLogHookForTest();
+				poco_warning(
+					KafkaManager()->Logger(),
+					fmt::format("CONFIG-KAFKA({}): Failed during {} stage for commandUUID={} ({})",
+								Utils::IntToSerialNumber(SerialNumber), Stage, CommandUUID,
+								Category));
 			} catch (...) {
 			}
 		}
@@ -26,7 +74,19 @@ namespace OpenWifi {
 
 	void SetConfigureKafkaFailureHookForTest(
 		std::function<void(ConfigureKafkaFailureStage)> Hook) {
+		std::lock_guard Lock(GConfigureKafkaHookMutex);
 		GConfigureKafkaFailureHookForTest = std::move(Hook);
+		GHasConfigureKafkaHooks.store(static_cast<bool>(GConfigureKafkaFailureHookForTest) ||
+										  static_cast<bool>(GConfigureKafkaLogHookForTest),
+									  std::memory_order_release);
+	}
+
+	void SetConfigureKafkaLogHookForTest(std::function<void()> Hook) {
+		std::lock_guard Lock(GConfigureKafkaHookMutex);
+		GConfigureKafkaLogHookForTest = std::move(Hook);
+		GHasConfigureKafkaHooks.store(static_cast<bool>(GConfigureKafkaFailureHookForTest) ||
+										  static_cast<bool>(GConfigureKafkaLogHookForTest),
+									  std::memory_order_release);
 	}
 
 	void GWKafkaEvents::Send() {
@@ -87,33 +147,27 @@ namespace OpenWifi {
 		}
 		published_ = true;
 
-		const std::string SerialStr = Utils::IntToSerialNumber(serialNumber_);
 		const char *Stage = "prepare";
 		try {
-			if (GConfigureKafkaFailureHookForTest) {
-				GConfigureKafkaFailureHookForTest(ConfigureKafkaFailureStage::Prepare);
-			}
+			InvokeFailureHookForTest(ConfigureKafkaFailureStage::Prepare);
 			if (!ShouldEmit()) {
 				return true;
 			}
 			Stage = "serialize";
-			if (GConfigureKafkaFailureHookForTest) {
-				GConfigureKafkaFailureHookForTest(ConfigureKafkaFailureStage::Serialize);
-			}
+			InvokeFailureHookForTest(ConfigureKafkaFailureStage::Serialize);
 			PopulatePayload(KafkaManager()->KafkaManagerMaximumPayloadSize());
 
 			Stage = "enqueue";
-			if (GConfigureKafkaFailureHookForTest) {
-				GConfigureKafkaFailureHookForTest(ConfigureKafkaFailureStage::Enqueue);
-			}
+			InvokeFailureHookForTest(ConfigureKafkaFailureStage::Enqueue);
 			Send();
 			return true;
-		} catch (const Poco::Exception &E) {
-			LogConfigureKafkaFailure(SerialStr, details_.CommandUUID, Stage, E.displayText());
-		} catch (const std::exception &E) {
-			LogConfigureKafkaFailure(SerialStr, details_.CommandUUID, Stage, E.what());
+		} catch (const Poco::Exception &) {
+			LogConfigureKafkaFailure(serialNumber_, details_.CommandUUID, Stage,
+									 "Poco::Exception");
+		} catch (const std::exception &) {
+			LogConfigureKafkaFailure(serialNumber_, details_.CommandUUID, Stage, "std::exception");
 		} catch (...) {
-			LogConfigureKafkaFailure(SerialStr, details_.CommandUUID, Stage, "unknown exception");
+			LogConfigureKafkaFailure(serialNumber_, details_.CommandUUID, Stage, "unknown");
 		}
 		return false;
 	}
@@ -144,12 +198,12 @@ namespace OpenWifi {
 				Utils::SerialNumberToInt(serialNumber), timestamp,
 				decision.CanonicalSuccess ? config : nullptr, std::move(Details));
 			(void)KEvent.Publish();
-		} catch (const Poco::Exception &E) {
-			LogConfigureKafkaFailure(serialNumber, commandUUID, "prepare", E.displayText());
-		} catch (const std::exception &E) {
-			LogConfigureKafkaFailure(serialNumber, commandUUID, "prepare", E.what());
+		} catch (const Poco::Exception &) {
+			LogConfigureKafkaFailure(serialNumber, commandUUID, "prepare", "Poco::Exception");
+		} catch (const std::exception &) {
+			LogConfigureKafkaFailure(serialNumber, commandUUID, "prepare", "std::exception");
 		} catch (...) {
-			LogConfigureKafkaFailure(serialNumber, commandUUID, "prepare", "unknown exception");
+			LogConfigureKafkaFailure(serialNumber, commandUUID, "prepare", "unknown");
 		}
 	}
 
@@ -167,12 +221,12 @@ namespace OpenWifi {
 			DeviceConfigurationChangeKafkaEvent KEvent(
 				Utils::SerialNumberToInt(serialNumber), timestamp, nullptr, std::move(Details));
 			(void)KEvent.Publish();
-		} catch (const Poco::Exception &E) {
-			LogConfigureKafkaFailure(serialNumber, commandUUID, "prepare", E.displayText());
-		} catch (const std::exception &E) {
-			LogConfigureKafkaFailure(serialNumber, commandUUID, "prepare", E.what());
+		} catch (const Poco::Exception &) {
+			LogConfigureKafkaFailure(serialNumber, commandUUID, "prepare", "Poco::Exception");
+		} catch (const std::exception &) {
+			LogConfigureKafkaFailure(serialNumber, commandUUID, "prepare", "std::exception");
 		} catch (...) {
-			LogConfigureKafkaFailure(serialNumber, commandUUID, "prepare", "unknown exception");
+			LogConfigureKafkaFailure(serialNumber, commandUUID, "prepare", "unknown");
 		}
 	}
 
