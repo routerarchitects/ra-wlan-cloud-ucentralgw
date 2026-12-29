@@ -191,7 +191,7 @@ namespace OpenWifi {
 
 	static const std::vector<PostDeviceCommand> PostCommands = {
 		{APCommands::Commands::configure, false, false, &RESTAPI_device_commandHandler::Configure,
-		 120000ms},
+		 240000ms},
 		{APCommands::Commands::upgrade, false, false, &RESTAPI_device_commandHandler::Upgrade,
 		 30000ms},
 		{APCommands::Commands::reboot, false, true, &RESTAPI_device_commandHandler::Reboot,
@@ -961,9 +961,14 @@ namespace OpenWifi {
 				}
 
 
+				const auto ConfiguredTimeoutMs = MicroServiceConfigGetInt(
+					"configure.timeout", static_cast<std::uint64_t>(timeout.count()));
+				const auto EffectiveTimeout =
+					ConfiguredTimeoutMs > 0 ? std::chrono::milliseconds(ConfiguredTimeoutMs)
+											: timeout;
 				return RESTAPI_RPC::WaitForCommand(CMD_RPC, APCommands::Commands::configure, true,
-												  Cmd, ConfigParams, *Request, *Response, timeout,
-												  nullptr, this, Logger_);
+												   Cmd, ConfigParams, *Request, *Response,
+												   EffectiveTimeout, nullptr, this, Logger_);
 			}
 			return InternalError(RESTAPI::Errors::RecordNotUpdated);
 		}

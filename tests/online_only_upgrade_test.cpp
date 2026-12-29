@@ -32,7 +32,10 @@
 #include "CommandManager.h"
 #include "ConfigurationCache.h"
 #include "Daemon.h"
+#include "GWKafkaEvents.h"
+#include "RESTAPI/RESTAPI_RPC.h"
 #include "RESTAPI/RESTAPI_command.h"
+#include "framework/ConfigurationValidator.h"
 #include "RESTAPI/RESTAPI_commands.h"
 #include "RESTAPI/RESTAPI_device_commandHandler.h"
 #include "StorageService.h"
@@ -65,9 +68,27 @@ namespace {
 		std::chrono::milliseconds acknowledgementWait;
 	};
 
+	std::string ConfigureReply(const Frame &frame, int error = 0, const std::string &text = "ok") {
+		const auto params = frame.payload->getObject("params");
+		const auto serial = params->getValue<std::string>("serial");
+		const auto uuid = params->getValue<std::uint64_t>("uuid");
+		Poco::JSON::Object reply;
+		Poco::JSON::Object result;
+		Poco::JSON::Object status;
+		status.set("error", error);
+		status.set("text", text);
+		result.set("serial", serial);
+		result.set("uuid", uuid);
+		result.set("status", status);
+		reply.set("result", result);
+		std::ostringstream os;
+		reply.stringify(os);
+		return os.str();
+	}
+
 	class TestConnection : public AP_Connection {
 	  public:
-		enum class FirstSend { Confirm, Hold, Disconnect, ReplyBeforeSendFailure, ThrowAfterWrite };
+		enum class FirstSend { Confirm, Hold, Disconnect, ReplyBeforeSendFailure, ThrowAfterWrite, Manual };
 
 		TestConnection(const std::string &serial, AP_Server &server, FirstSend action, std::string reply)
 			: AP_Connection(Poco::Logger::root(), nullptr, Utils::SerialNumberToInt(serial)),
@@ -101,6 +122,9 @@ namespace {
 			if (first && Action_ == FirstSend::Hold && !Release_.tryWait(5000)) {
 				return false;
 			}
+			if (Action_ == FirstSend::Manual) {
+				return true;
+			}
 			const auto &reply = first ? Reply_ : Ack;
 			if (!reply.empty()) {
 				Respond(frame, reply);
@@ -109,7 +133,12 @@ namespace {
 		}
 
 		void Respond(const Frame &frame, const std::string &payload = Ack) {
-			auto reply = Parse(payload);
+			const auto effectivePayload =
+				(payload == Ack && frame.payload &&
+				 frame.payload->getValue<std::string>("method") == "configure")
+					? ConfigureReply(frame)
+					: payload;
+			auto reply = Parse(effectivePayload);
 			reply->set("jsonrpc", "2.0");
 			reply->set("id", frame.payload->getValue<std::uint64_t>("id"));
 			std::ostringstream framePayload;
@@ -1174,7 +1203,7 @@ namespace {
 			  "bulk deletion must retain transmission evidence once the scheduler has claimed the configure");
 		connection->ReportState(DeviceRecord(serial).UUID - 1);
 		Check(connection->FrameCount() == 1, "a configure with an unresolved acknowledgement must not be sent twice");
-		connection->Respond(frame);
+		connection->Respond(frame, ConfigureReply(frame));
 		WaitForCommandStatus(uuid, "completed");
 	}
 
@@ -1446,7 +1475,7 @@ namespace {
 				  framesBeforeRegistration == 0 && connection->FrameCount() == 1,
 			  "the same configure must block upgrade before registration and while outstanding");
 		ExpectUpgradeResult(otherUpgrade, otherConnection->WaitForFrame(), "completed");
-		connection->Respond(frame);
+		connection->Respond(frame, ConfigureReply(frame));
 		WaitForCommandStatus(configureRecord.UUID, "completed");
 		const auto upgrade = Upgrade(serial, OnlineOnly);
 		ExpectUpgradeResult(upgrade, connection->WaitForFrame(1), "completed");
@@ -1656,7 +1685,7 @@ namespace {
 
 		const auto frame = connection->WaitForFrame();
 		const auto duringExecution = Upgrade(serial, OnlineOnly);
-		connection->Respond(frame);
+		connection->Respond(frame, ConfigureReply(frame));
 		WaitForCommandStatus(uuid, "completed");
 
 		for (const auto &response : {duringAdmission, duringExecution}) {
@@ -1816,6 +1845,892 @@ namespace {
 		Check(prior.Status == "timedout" && prior.Executed == timedOut.Executed &&
 				  prior.Completed == timedOut.Completed && CommandHistory(serial).size() == 2,
 			  "late acknowledgement must leave the prior timeout intact");
+	}
+
+	void TestMduConfigureLifecycle(Gateway &gateway) {
+		const std::string serial = "020000000199";
+		CreateDevice(serial);
+		auto connection = gateway.Connect(serial, Send::Manual, "");
+
+		auto runConfigure = [&](const std::string &query,
+								const std::function<std::string(const Frame &)> &makeReply) {
+			const auto frameIndex = connection->FrameCount();
+			HttpResponse resp{};
+			Worker post([&] {
+				resp = Post(serial, "configure", ConfigureOptions + When(0), query);
+			});
+			try {
+				const auto frame = connection->WaitForFrame(frameIndex);
+				const auto targetUUID =
+					frame.payload->getObject("params")->getValue<std::uint64_t>("uuid");
+				connection->Respond(frame, makeReply(frame));
+				post.Finish();
+				return std::pair{resp, targetUUID};
+			} catch (const std::exception &e) {
+				post.Finish();
+				std::ostringstream os;
+				if (resp.body)
+					resp.body->stringify(os);
+				throw std::runtime_error(std::string(e.what()) + " (http=" +
+										 std::to_string(static_cast<int>(resp.status)) +
+										 " body=" + os.str() + ")");
+			}
+		};
+
+		// 1. error == 0 promotes Devices and completes command.
+		const auto [okResp, okUUID] = runConfigure("", [](const Frame &f) { return ConfigureReply(f, 0, "Applied"); });
+		Check(okResp.status == OK && okResp.body->getValue<std::string>("status") == "completed" &&
+				  okResp.body->getValue<std::uint64_t>("errorCode") == 0 &&
+				  DeviceRecord(serial).UUID == okUUID && DeviceRecord(serial).pendingUUID == 0,
+			  "error==0 configure must complete and promote Devices");
+
+		// 2. Single-winner transition guard: re-running CompleteConfigureRecord must not overwrite.
+		const auto okCmdUUID = okResp.body->getValue<std::string>("UUID");
+		bool transitioned = true;
+		Check(StorageService()->CompleteConfigureRecord(okCmdUUID, Utils::Now() + 5, 2, "late", "{}",
+														"failed", 1.0, transitioned) &&
+				  !transitioned && CommandRecord(okCmdUUID).Status == "completed" &&
+				  CommandRecord(okCmdUUID).ErrorCode == 0,
+			  "CompleteConfigureRecord must not overwrite a terminal configure record");
+
+		// 3. error == 2 (non-strict) keeps HTTP 200 completed with ErrorCode=2 and clears pending without promoting.
+		const auto prevUUID = DeviceRecord(serial).UUID;
+		const auto [rejResp, rejUUID] = runConfigure("", [](const Frame &f) { return ConfigureReply(f, 2, "Rejected"); });
+		Check(rejUUID != prevUUID && rejResp.status == OK &&
+				  rejResp.body->getValue<std::string>("status") == "completed" &&
+				  rejResp.body->getValue<std::uint64_t>("errorCode") == 2 &&
+				  DeviceRecord(serial).UUID == prevUUID && DeviceRecord(serial).pendingUUID == 0,
+			  "error==2 configure must clear pending without promoting Devices");
+
+		// 4. error == 1 with StrictConfigure=true persists failed (ErrorCode=1) while promoting Devices.
+		{
+			GWObjects::CommandDetails strictCmd;
+			strictCmd.UUID = MicroServiceCreateUUID();
+			strictCmd.SerialNumber = serial;
+			strictCmd.Command = uCentralProtocol::CONFIGURE;
+			strictCmd.SubmittedBy = "test";
+			Poco::JSON::Object strictParams;
+			Check(StorageService()->QueueConfigureCommand(strictCmd, R"({"uuid":1})", strictParams) &&
+					  StorageService()->StartConfigureDispatch(strictCmd.UUID),
+				  "could not stage strict configure");
+			std::string strictBusy;
+			APCommands::Commands strictBusyCmd = APCommands::Commands::unknown;
+			auto strictRes = CommandManager()->ReserveCommand(serial, strictCmd.UUID,
+															  APCommands::Commands::configure,
+															  strictBusy, strictBusyCmd);
+			Check(static_cast<bool>(strictRes), "could not reserve strict configure");
+			const auto strictFrameIdx = connection->FrameCount();
+			bool strictSent = false;
+			auto strictPromise = CommandManager()->PostCommand(
+				CommandManager()->Next_RPC_ID(), APCommands::Commands::configure, serial,
+				uCentralProtocol::CONFIGURE, strictParams, strictCmd.UUID, strictSent, true, false,
+				5000ms, false, true);
+			Check(strictSent && strictPromise != nullptr, "could not send strict configure");
+			StorageService()->MarkConfigureSent(strictCmd.UUID);
+			auto strictFuture = strictPromise->get_future();
+			const auto strictFrame = connection->WaitForFrame(strictFrameIdx);
+			const auto strictUUID =
+				strictFrame.payload->getObject("params")->getValue<std::uint64_t>("uuid");
+			connection->Respond(strictFrame, ConfigureReply(strictFrame, 1, "Partial"));
+			Check(strictFuture.wait_for(5s) == std::future_status::ready,
+				  "strict configure promise did not resolve");
+			const auto strictRecord = CommandRecord(strictCmd.UUID);
+			Check(strictRecord.Status == "failed" && strictRecord.ErrorCode == 1 &&
+					  DeviceRecord(serial).UUID == strictUUID && DeviceRecord(serial).pendingUUID == 0,
+				  "strict error==1 configure must persist failed while promoting Devices");
+		}
+
+		// 5. Identity mismatch (wrong uuid with error==0) fails closed without promoting Devices.
+		const auto beforeMismatch = DeviceRecord(serial).UUID;
+		const auto [mismatchResp, mismatchUUID] = runConfigure("", [](const Frame &f) {
+			const auto params = f.payload->getObject("params");
+			const auto s = params->getValue<std::string>("serial");
+			const auto u = params->getValue<std::uint64_t>("uuid") - 1;
+			return R"({"result":{"serial":")" + s + R"(","uuid":)" + std::to_string(u) +
+				   R"(,"status":{"error":0,"text":"ok"}}})";
+		});
+		Check(mismatchUUID != beforeMismatch &&
+				  mismatchResp.body->getValue<std::string>("status") == "failed" &&
+				  mismatchResp.body->getValue<std::uint64_t>("errorCode") == 1 &&
+				  DeviceRecord(serial).UUID == beforeMismatch && DeviceRecord(serial).pendingUUID == 0,
+			  "mismatched uuid configure reply must fail closed and clear pending");
+
+		// 6. Top-level JSON-RPC error fails closed without promoting Devices.
+		const auto beforeRpcErr = DeviceRecord(serial).UUID;
+		const auto [rpcErrResp, rpcErrUUID] = runConfigure("", [](const Frame &) {
+			return R"({"error":{"code":-32602,"message":"Invalid params"}})";
+		});
+		Check(rpcErrUUID != beforeRpcErr &&
+				  rpcErrResp.body->getValue<std::string>("status") == "failed" &&
+				  rpcErrResp.body->getValue<std::uint64_t>("errorCode") == 1 &&
+				  rpcErrResp.body->getValue<std::string>("errorText").find("Invalid params") != std::string::npos &&
+				  DeviceRecord(serial).UUID == beforeRpcErr && DeviceRecord(serial).pendingUUID == 0,
+			  "top-level JSON-RPC error must fail closed with sanitized errorText");
+
+		// 7. SetCommandTimedOut on dispatched configure transitions once and preserves Executed.
+		GWObjects::CommandDetails queued;
+		queued.UUID = MicroServiceCreateUUID();
+		queued.SerialNumber = serial;
+		queued.Command = uCentralProtocol::CONFIGURE;
+		queued.SubmittedBy = "test";
+		Poco::JSON::Object params;
+		Check(StorageService()->QueueConfigureCommand(queued, R"({"uuid":1})", params) &&
+				  StorageService()->StartConfigureDispatch(queued.UUID),
+			  "could not stage configure for timeout test");
+		StorageService()->MarkConfigureSent(queued.UUID);
+		const auto beforeTimeout = CommandRecord(queued.UUID);
+		Check(StorageService()->SetCommandTimedOut(queued.UUID), "SetCommandTimedOut failed");
+		const auto afterTimeout = CommandRecord(queued.UUID);
+		Check(afterTimeout.Status == "timedout" && afterTimeout.Executed == beforeTimeout.Executed &&
+				  afterTimeout.Completed > 0,
+			  "SetCommandTimedOut must transition configure to timedout preserving Executed");
+		Check(StorageService()->SetCommandTimedOut(queued.UUID) &&
+				  CommandRecord(queued.UUID).Completed == afterTimeout.Completed,
+			  "SetCommandTimedOut must be idempotent for already-timedout configure");
+
+		// 8. Stale A-after-B ResolveConfigureAcknowledgement must not mutate newer staged B.
+		GWObjects::CommandDetails cmdB;
+		cmdB.UUID = MicroServiceCreateUUID();
+		cmdB.SerialNumber = serial;
+		cmdB.Command = uCentralProtocol::CONFIGURE;
+		cmdB.SubmittedBy = "test";
+		Poco::JSON::Object paramsB;
+		Check(StorageService()->QueueConfigureCommand(cmdB, R"({"uuid":1})", paramsB),
+			  "could not stage newer configure B");
+		const auto stagedB = DeviceRecord(serial);
+		StorageService()->ResolveConfigureAcknowledgement(serial, "stale-cmd-A",
+														 stagedB.pendingUUID - 1, true, true);
+		StorageService()->ResolveConfigureAcknowledgement(serial, "stale-cmd-A",
+														 stagedB.pendingUUID, false, true);
+		const auto afterStale = DeviceRecord(serial);
+		Check(afterStale.UUID == stagedB.UUID &&
+				  afterStale.pendingUUID == stagedB.pendingUUID &&
+				  afterStale.pendingConfigurationCmd == cmdB.UUID &&
+				  afterStale.pendingConfiguration == stagedB.pendingConfiguration,
+			  "stale ResolveConfigureAcknowledgement for A must leave newer staged B untouched");
+
+		// 9. compress_cmd=true configure reads uncompressed CommandList.Details UUID and promotes Devices.
+		std::string compSerial = "020000000200";
+		CreateDevice(compSerial);
+		auto capsJson =
+			Parse(R"({"compatible":"test","model":"test","platform":"ap","compress_cmd":true})");
+		Config::Capabilities caps(capsJson);
+		auto capSess = StorageService()->StartSession();
+		Check(StorageService()->UpdateDeviceCapabilities(capSess, compSerial, caps),
+			  "could not set compress_cmd capability");
+		auto compConn = gateway.Connect(compSerial, Send::Manual, "");
+		HttpResponse compResp{};
+		Worker compPost([&] {
+			compResp = Post(compSerial, "configure", ConfigureOptions + When(0));
+		});
+		const auto compFrame = compConn->WaitForFrame(0);
+		const auto compParams = compFrame.payload->getObject("params");
+		Check(compParams->has(uCentralProtocol::COMPRESS_64),
+			  "compress_cmd=true must send compressed params over the wire");
+		std::string uncompressedParams;
+		Check(Utils::ExtractBase64CompressedData(
+				  compParams->getValue<std::string>(uCentralProtocol::COMPRESS_64),
+				  uncompressedParams,
+				  compParams->getValue<std::uint64_t>(uCentralProtocol::COMPRESS_SZ)),
+			  "could not decompress wire configure params");
+		const auto compTargetUUID = Parse(uncompressedParams)->getValue<std::uint64_t>("uuid");
+		compConn->Respond(compFrame,
+						  R"({"result":{"serial":")" + compSerial + R"(","uuid":)" +
+							  std::to_string(compTargetUUID) +
+							  R"(,"status":{"error":0,"text":"Compressed OK"}}})");
+		compPost.Finish();
+		Check(compResp.status == OK &&
+				  compResp.body->getValue<std::string>("status") == "completed" &&
+				  compResp.body->getValue<std::uint64_t>("errorCode") == 0 &&
+				  DeviceRecord(compSerial).UUID == compTargetUUID &&
+				  DeviceRecord(compSerial).pendingUUID == 0,
+			  "compress_cmd=true configure must extract Details.uuid and promote Devices");
+
+		// 10. Sync configure wait timeout returns HTTP 200 pending without promoting Devices.
+		auto &appCfg = Poco::Util::Application::instance().config();
+		appCfg.setInt("configure.timeout", 150);
+		const auto beforeWaitTimeout = DeviceRecord(compSerial).UUID;
+		HttpResponse timeoutResp{};
+		Worker timeoutPost([&] {
+			timeoutResp = Post(compSerial, "configure", ConfigureOptions + When(0));
+		});
+		const auto ignoredFrame = compConn->WaitForFrame(1);
+		(void)ignoredFrame;
+		timeoutPost.Finish();
+		appCfg.remove("configure.timeout");
+		const auto afterWaitTimeout = DeviceRecord(compSerial);
+		Check(timeoutResp.status == OK &&
+				  timeoutResp.body->getValue<std::string>("status") == "pending" &&
+				  timeoutResp.body->getValue<std::uint64_t>("executed") > 0 &&
+				  timeoutResp.body->getValue<std::uint64_t>("completed") == 0 &&
+				  afterWaitTimeout.UUID == beforeWaitTimeout &&
+				  afterWaitTimeout.pendingUUID > beforeWaitTimeout,
+			  "sync configure timeout must return 200 pending without promoting Devices");
+
+		// 11. Queued upgrade receiving top-level JSON-RPC error must NOT be marked completed.
+		std::string upgSerial = "020000000201";
+		CreateDevice(upgSerial);
+		auto upgConn = gateway.Connect(upgSerial, Send::Manual, "");
+		GWObjects::CommandDetails upgCmd;
+		upgCmd.UUID = MicroServiceCreateUUID();
+		upgCmd.SerialNumber = upgSerial;
+		upgCmd.Command = uCentralProtocol::UPGRADE;
+		upgCmd.SubmittedBy = "test";
+		upgCmd.Submitted = Utils::Now();
+		upgCmd.Details =
+			R"({"serial":")" + upgSerial + R"(","uri":"https://example.test/firmware.bin","when":0})";
+		Check(StorageService()->AddCommand(upgCmd.SerialNumber, upgCmd,
+										   Storage::CommandExecutionType::COMMAND_PENDING),
+			  "could not queue upgrade for JSON-RPC error regression test");
+		RunScheduler();
+		const auto upgFrame = upgConn->WaitForFrame(0);
+		upgConn->Respond(upgFrame, R"({"error":{"code":-32602,"message":"Invalid parameters"}})");
+		Poco::Thread::sleep(200);
+		const auto upgAfter = CommandRecord(upgCmd.UUID);
+		Check(upgAfter.Status == "executed" && upgAfter.Completed == 0,
+			  "queued upgrade receiving top-level JSON-RPC error must not be marked completed");
+
+		// 12a. F14/F23: Configure A then competing configure B (deterministic reserve checkpoint).
+		{
+			std::string f14Serial = "020000000202";
+			CreateDevice(f14Serial);
+			auto f14Conn = gateway.Connect(f14Serial, Send::Manual, "");
+			GWObjects::CommandDetails cmdA;
+			cmdA.UUID = MicroServiceCreateUUID();
+			cmdA.SerialNumber = f14Serial;
+			cmdA.Command = uCentralProtocol::CONFIGURE;
+			cmdA.SubmittedBy = "test";
+			Poco::JSON::Object paramsA;
+			Check(StorageService()->QueueConfigureCommand(cmdA, R"({"uuid":1})", paramsA),
+				  "could not queue configure A");
+			const auto configA = DeviceRecord(f14Serial).pendingConfiguration;
+			RunScheduler();
+			const auto frameA = f14Conn->WaitForFrame(0);
+			const auto uuidA =
+				frameA.payload->getObject("params")->getValue<std::uint64_t>("uuid");
+
+			Poco::Event reachedResolve;
+			Poco::Event releaseResolve;
+			Poco::Event reachedReserveB;
+			HttpResponse respB{};
+			std::optional<Worker> postB;
+			struct HookGuard {
+				Poco::Event &Release;
+				~HookGuard() {
+					Release.set();
+					CommandManager()->SetConfigureResolveHookForTest(nullptr);
+					CommandManager()->SetReserveHookForTest(nullptr);
+				}
+			} guard{releaseResolve};
+
+			CommandManager()->SetConfigureResolveHookForTest([&] {
+				reachedResolve.set();
+				Check(releaseResolve.tryWait(5000), "F14/F23 resolve hook timed out");
+			});
+			CommandManager()->SetReserveHookForTest([&](const std::string &s) {
+				if (s == f14Serial) {
+					reachedReserveB.set();
+				}
+			});
+
+			f14Conn->Respond(frameA, ConfigureReply(frameA, 0, "Applied A"));
+			Check(reachedResolve.tryWait(5000), "configure A did not reach resolve hook");
+			Check(CommandManager()->IsLockedForTest(),
+				  "A must still hold LocalMutex_ at the post-commit/pre-resolution checkpoint");
+			Check(CommandRecord(cmdA.UUID).Status == "completed" &&
+					  DeviceRecord(f14Serial).pendingUUID == uuidA,
+				  "A must commit CommandList before resolving Devices");
+
+			postB.emplace([&] {
+				respB = Post(f14Serial, "configure", ConfigureOptions + When(0));
+			});
+			Check(reachedReserveB.tryWait(5000), "configure B did not reach ReserveCommand");
+			Check(CommandManager()->IsLockedForTest() && f14Conn->FrameCount() == 1 &&
+					  DeviceRecord(f14Serial).pendingUUID == uuidA,
+				  "configure B must block on LocalMutex_ without staging or sending");
+
+			CommandManager()->SetReserveHookForTest(nullptr);
+			releaseResolve.set();
+
+			const auto frameB = f14Conn->WaitForFrame(1);
+			Check(frameB.payload->getValue<std::string>("method") == "configure",
+				  "expected configure frame for B");
+			const auto uuidB =
+				frameB.payload->getObject("params")->getValue<std::uint64_t>("uuid");
+			Check(uuidB != uuidA && DeviceRecord(f14Serial).UUID == uuidA &&
+					  DeviceRecord(f14Serial).Configuration == configA,
+				  "A must be current with distinct B UUID before replying to B");
+
+			f14Conn->Respond(frameB, ConfigureReply(frameB, 2, "Rejected B"));
+			postB->Finish();
+			Check(respB.status == OK && respB.body->getValue<std::string>("status") == "completed" &&
+					  respB.body->getValue<std::uint64_t>("errorCode") == 2,
+				  "rejected B must return non-strict 200 completed with errorCode=2");
+			const auto recB = CommandRecord(respB.body->getValue<std::string>("UUID"));
+			const auto finalDev = DeviceRecord(f14Serial);
+			Check(recB.Status == "completed" && recB.ErrorCode == 2 &&
+					  finalDev.UUID == uuidA && finalDev.Configuration == configA &&
+					  finalDev.pendingUUID == 0 && finalDev.pendingConfiguration.empty() &&
+					  finalDev.pendingConfigurationCmd.empty(),
+				  "A must stay current and B pending fields must clear after B rejects");
+		}
+
+		// 12b. F14/F23: Configure A then competing online-only upgrade (deterministic).
+		{
+			std::string f14UpgSerial = "020000000207";
+			CreateDevice(f14UpgSerial);
+			auto f14UpgConn = gateway.Connect(f14UpgSerial, Send::Manual, "");
+			GWObjects::CommandDetails cmdA;
+			cmdA.UUID = MicroServiceCreateUUID();
+			cmdA.SerialNumber = f14UpgSerial;
+			cmdA.Command = uCentralProtocol::CONFIGURE;
+			cmdA.SubmittedBy = "test";
+			Poco::JSON::Object paramsA;
+			Check(StorageService()->QueueConfigureCommand(cmdA, R"({"uuid":1})", paramsA),
+				  "could not queue configure A for upgrade test");
+			RunScheduler();
+			const auto frameA = f14UpgConn->WaitForFrame(0);
+			const auto uuidA =
+				frameA.payload->getObject("params")->getValue<std::uint64_t>("uuid");
+
+			Poco::Event reachedResolve;
+			Poco::Event releaseResolve;
+			Poco::Event reachedReserveUpg;
+			HttpResponse respUpg{};
+			std::optional<Worker> postUpg;
+			struct HookGuard {
+				Poco::Event &Release;
+				~HookGuard() {
+					Release.set();
+					CommandManager()->SetConfigureResolveHookForTest(nullptr);
+					CommandManager()->SetReserveHookForTest(nullptr);
+				}
+			} guard{releaseResolve};
+
+			CommandManager()->SetConfigureResolveHookForTest([&] {
+				reachedResolve.set();
+				Check(releaseResolve.tryWait(5000), "F14/F23 upgrade resolve hook timed out");
+			});
+			CommandManager()->SetReserveHookForTest([&](const std::string &s) {
+				if (s == f14UpgSerial) {
+					reachedReserveUpg.set();
+				}
+			});
+
+			f14UpgConn->Respond(frameA, ConfigureReply(frameA, 0, "Applied A"));
+			Check(reachedResolve.tryWait(5000), "configure A did not reach resolve hook");
+			Check(CommandManager()->IsLockedForTest(),
+				  "A must still hold LocalMutex_ before upgrade reservation");
+
+			postUpg.emplace([&] { respUpg = Upgrade(f14UpgSerial, OnlineOnly); });
+			Check(reachedReserveUpg.tryWait(5000), "upgrade did not reach ReserveCommand");
+			Check(CommandManager()->IsLockedForTest() && f14UpgConn->FrameCount() == 1,
+				  "upgrade must block on LocalMutex_ and not send while A is finalizing");
+
+			CommandManager()->SetReserveHookForTest(nullptr);
+			releaseResolve.set();
+
+			const auto upgFrame = f14UpgConn->WaitForFrame(1);
+			f14UpgConn->Respond(upgFrame);
+			postUpg->Finish();
+			ExpectUpgradeResult(respUpg, upgFrame, "completed");
+			Check(DeviceRecord(f14UpgSerial).UUID == uuidA &&
+					  DeviceRecord(f14UpgSerial).pendingUUID == 0,
+				  "A must remain current after subsequent online-only upgrade succeeds");
+		}
+
+		// 13. F14/F26/F29: Waiter is notified immediately after unlock BEFORE Kafka publication,
+		//     hook state uses shared_ptr & drains in-flight callbacks, HTTP strict=true 400
+		//     mapping is verified while Kafka is paused, and async commands still publish.
+		{
+			std::string s1 = "020000000203";
+			std::string s2 = "020000000204";
+			CreateDevice(s1);
+			CreateDevice(s2);
+			auto c1 = gateway.Connect(s1, Send::Manual, "");
+
+			auto &appCfg = Poco::Util::Application::instance().config();
+			appCfg.setInt("configure.timeout", 300);
+
+			struct KafkaPauseState {
+				Poco::Event Reached;
+				Poco::Event Release;
+				Poco::Event Done;
+				std::atomic<int> InFlight{0};
+				std::atomic<bool> Completed{false};
+			};
+			struct KafkaHookGuard {
+				std::shared_ptr<KafkaPauseState> State;
+				~KafkaHookGuard() {
+					State->Release.set();
+					if (State->InFlight.load(std::memory_order_acquire) > 0) {
+						(void)State->Done.tryWait(5000);
+					}
+					CommandManager()->SetConfigureKafkaHookForTest(nullptr);
+					CommandManager()->SetConfigureKafkaCompleteHookForTest(nullptr);
+				}
+			};
+
+			auto runPausedKafkaSync = [&](int errCode, const std::string &msg, bool expectedPromoted) {
+				auto state = std::make_shared<KafkaPauseState>();
+				KafkaHookGuard kGuard{state};
+
+				CommandManager()->SetConfigureKafkaHookForTest([state] {
+					state->InFlight.fetch_add(1, std::memory_order_acq_rel);
+					state->Reached.set();
+					(void)state->Release.tryWait(5000);
+				});
+				CommandManager()->SetConfigureKafkaCompleteHookForTest([state](const std::string &) {
+					state->Completed.store(true, std::memory_order_release);
+					state->InFlight.fetch_sub(1, std::memory_order_acq_rel);
+					state->Done.set();
+				});
+
+				const auto idx = c1->FrameCount();
+				const auto prevUUID = DeviceRecord(s1).UUID;
+				HttpResponse resp{};
+				Worker p([&] { resp = Post(s1, "configure", ConfigureOptions + When(0)); });
+				const auto frame = c1->WaitForFrame(idx);
+				const auto targetUUID =
+					frame.payload->getObject("params")->getValue<std::uint64_t>("uuid");
+				c1->Respond(frame, ConfigureReply(frame, errCode, msg));
+				Check(state->Reached.tryWait(5000), "configure did not reach Kafka hook");
+
+				// F26: HTTP waiter MUST complete while Kafka is still paused.
+				p.Finish();
+				Check(resp.status == OK &&
+						  resp.body->getValue<std::string>("status") == "completed" &&
+						  resp.body->getValue<std::uint64_t>("errorCode") ==
+							  static_cast<std::uint64_t>(errCode),
+					  "HTTP waiter must complete with persisted status while Kafka is paused");
+				const auto dev = DeviceRecord(s1);
+				Check(dev.pendingUUID == 0 &&
+						  dev.UUID == (expectedPromoted ? targetUUID : prevUUID),
+					  "Devices state must be finalized before Kafka releases");
+
+				// Unrelated device can reserve LocalMutex_ while Kafka is paused.
+				std::string busy2;
+				APCommands::Commands busyCmd2 = APCommands::Commands::unknown;
+				auto res2 = CommandManager()->ReserveCommand(
+					s2, "other-dev-cmd", APCommands::Commands::configure, busy2, busyCmd2);
+				Check(static_cast<bool>(res2),
+					  "another device must acquire LocalMutex_ while Kafka is paused");
+
+				state->Release.set();
+				Check(state->Done.tryWait(5000) && state->Completed.load(),
+					  "Kafka publication did not finish cleanly after release");
+			};
+
+			runPausedKafkaSync(0, "Applied", true);
+			runPausedKafkaSync(2, "Rejected", false);
+
+			// Strict ?strict=true error == 2 through the normal Post() HTTP handler:
+			// HTTP 400 failed, errorCode=2 while Kafka is still paused.
+			{
+				ConfigurationValidator()->Start();
+				struct ValidatorGuard {
+					~ValidatorGuard() { ConfigurationValidator()->Stop(); }
+				} valGuard;
+
+				auto state = std::make_shared<KafkaPauseState>();
+				KafkaHookGuard kGuard{state};
+				CommandManager()->SetConfigureKafkaHookForTest([state] {
+					state->InFlight.fetch_add(1, std::memory_order_acq_rel);
+					state->Reached.set();
+					(void)state->Release.tryWait(5000);
+				});
+				CommandManager()->SetConfigureKafkaCompleteHookForTest([state](const std::string &) {
+					state->Completed.store(true, std::memory_order_release);
+					state->InFlight.fetch_sub(1, std::memory_order_acq_rel);
+					state->Done.set();
+				});
+
+				const std::string validStrictCfg =
+					R"({"uuid":1,"interfaces":[{"name":"WAN","role":"upstream","ethernet":[{"select-ports":["WAN*"]}],"ipv4":{"addressing":"dynamic"}},{"name":"LAN","role":"downstream","ethernet":[{"select-ports":["LAN*"]}],"ipv4":{"addressing":"static","subnet":"192.168.1.1/24","dhcp":{"lease-first":10,"lease-count":100,"lease-time":"6h"}}}],"metrics":{"health":{"interval":120},"statistics":{"interval":60,"types":["ssids","lldp","clients"]}},"radios":[{"band":"2G","channel":"auto","channel-mode":"HE","country":"CA"}],"services":{"ssh":{"port":22}}})";
+				Poco::JSON::Object strictBodyWrap;
+				strictBodyWrap.set("UUID", 1);
+				strictBodyWrap.set("configuration", validStrictCfg);
+				std::ostringstream strictWrapOs;
+				strictBodyWrap.stringify(strictWrapOs);
+				const auto wrapStr = strictWrapOs.str();
+				// Trim outer '{' and '}' to match Post() options format
+				const std::string strictOptions =
+					"," + wrapStr.substr(1, wrapStr.size() - 2);
+
+				const auto idx = c1->FrameCount();
+				const auto beforeDev = DeviceRecord(s1);
+				HttpResponse strictResp{};
+				Worker strictWorker([&] {
+					strictResp = Post(s1, "configure", strictOptions + When(0), "?strict=true");
+				});
+				const auto frame = c1->WaitForFrame(idx);
+				c1->Respond(frame, ConfigureReply(frame, 2, "Strict reject"));
+				Check(state->Reached.tryWait(5000), "strict configure did not reach Kafka hook");
+				strictWorker.Finish();
+
+				Check(!state->Completed.load(std::memory_order_acquire),
+					  "Kafka publication finished before strict HTTP assertions");
+				Check(strictResp.status == BadRequest &&
+						  strictResp.body->getValue<std::string>("status") == "failed" &&
+						  strictResp.body->getValue<std::uint64_t>("errorCode") == 2,
+					  "strict ?strict=true error=2 must return HTTP 400 failed before Kafka releases");
+				const auto strictCmdUUID = strictResp.body->getValue<std::string>("UUID");
+				const auto strictRec = CommandRecord(strictCmdUUID);
+				const auto afterDev = DeviceRecord(s1);
+				Check(strictRec.Status == "failed" && strictRec.ErrorCode == 2 &&
+						  afterDev.UUID == beforeDev.UUID &&
+						  afterDev.Configuration == beforeDev.Configuration &&
+						  afterDev.pendingUUID == 0 && afterDev.pendingConfiguration.empty() &&
+						  afterDev.pendingConfigurationCmd.empty(),
+					  "strict ?strict=true error=2 must persist failed and clear pending without promoting");
+				state->Release.set();
+				Check(state->Done.tryWait(5000) && state->Completed.load(),
+					  "strict Kafka publication did not finish cleanly");
+			}
+
+			// Async command without a waiter still publishes Kafka outcome, and guard drains
+			// cleanly even if exited while paused.
+			{
+				auto state = std::make_shared<KafkaPauseState>();
+				{
+					KafkaHookGuard kGuard{state};
+					CommandManager()->SetConfigureKafkaHookForTest([state] {
+						state->InFlight.fetch_add(1, std::memory_order_acq_rel);
+						state->Reached.set();
+						(void)state->Release.tryWait(5000);
+					});
+					CommandManager()->SetConfigureKafkaCompleteHookForTest(
+						[state](const std::string &) {
+							state->Completed.store(true, std::memory_order_release);
+							state->InFlight.fetch_sub(1, std::memory_order_acq_rel);
+							state->Done.set();
+						});
+					GWObjects::CommandDetails asyncCmd;
+					asyncCmd.UUID = MicroServiceCreateUUID();
+					asyncCmd.SerialNumber = s1;
+					asyncCmd.Command = uCentralProtocol::CONFIGURE;
+					asyncCmd.SubmittedBy = "test";
+					Poco::JSON::Object asyncParams;
+					Check(StorageService()->QueueConfigureCommand(asyncCmd, R"({"uuid":1})",
+																  asyncParams),
+						  "could not queue async configure for F26");
+					const auto idx = c1->FrameCount();
+					RunScheduler();
+					const auto asyncFrame = c1->WaitForFrame(idx);
+					c1->Respond(asyncFrame, ConfigureReply(asyncFrame, 0, "Async OK"));
+					Check(state->Reached.tryWait(5000),
+						  "async configure without waiter must still reach Kafka publish");
+					// Intentionally exit kGuard while callback is paused to verify bounded drain.
+				}
+				Check(state->Completed.load(),
+					  "KafkaHookGuard must release and drain paused async callback on scope exit");
+			}
+
+			appCfg.remove("configure.timeout");
+		}
+
+		// 14. F17: Boundary-crossing UTF-8 diagnostics on error=1 and error=2 persist valid UTF-8.
+		{
+			std::string f17Serial = "020000000205";
+			CreateDevice(f17Serial);
+			auto f17Conn = gateway.Connect(f17Serial, Send::Manual, "");
+			auto runF17Configure = [&](int errCode, const std::string &msg) {
+				const auto idx = f17Conn->FrameCount();
+				HttpResponse resp{};
+				Worker post([&] {
+					resp = Post(f17Serial, "configure", ConfigureOptions + When(0));
+				});
+				const auto frame = f17Conn->WaitForFrame(idx);
+				const auto uuid =
+					frame.payload->getObject("params")->getValue<std::uint64_t>("uuid");
+				f17Conn->Respond(frame, ConfigureReply(frame, errCode, msg));
+				post.Finish();
+				return std::pair{resp, uuid};
+			};
+
+			const std::string rupee = "\xE2\x82\xB9";
+			const std::string boundaryMsg = std::string(511, 'x') + rupee;
+			const auto [e1Resp, e1UUID] = runF17Configure(1, boundaryMsg);
+			Check(e1Resp.status == OK && e1Resp.body->getValue<std::uint64_t>("errorCode") == 1 &&
+					  e1Resp.body->getValue<std::string>("errorText") == std::string(511, 'x') &&
+					  DeviceRecord(f17Serial).UUID == e1UUID &&
+					  DeviceRecord(f17Serial).pendingUUID == 0,
+				  "error==1 with boundary UTF-8 must truncate cleanly and promote Devices");
+
+			const auto beforeE2 = DeviceRecord(f17Serial).UUID;
+			const auto [e2Resp, e2UUID] = runF17Configure(2, boundaryMsg);
+			Check(e2UUID != beforeE2 && e2Resp.status == OK &&
+					  e2Resp.body->getValue<std::uint64_t>("errorCode") == 2 &&
+					  e2Resp.body->getValue<std::string>("errorText") == std::string(511, 'x') &&
+					  DeviceRecord(f17Serial).UUID == beforeE2 &&
+					  DeviceRecord(f17Serial).pendingUUID == 0,
+				  "error==2 with boundary UTF-8 must truncate cleanly without promoting Devices");
+		}
+
+		// 15. F22/F27: Kafka exceptions in Prepare, Serialize, Enqueue, and diagnostic logging are
+		//     contained without crashing or leaking raw exception text, committed outcomes &
+		//     waiter notifications remain intact, and timeout batches continue.
+		{
+			std::string f22Serial = "020000000206";
+			CreateDevice(f22Serial);
+			auto f22Conn = gateway.Connect(f22Serial, Send::Manual, "");
+
+			struct CaptureChannel final : public Poco::Channel {
+				std::mutex M;
+				std::vector<std::string> Lines;
+				void log(const Poco::Message &msg) override {
+					std::lock_guard L(M);
+					Lines.push_back(msg.getText());
+				}
+				std::string Joined() {
+					std::lock_guard L(M);
+					std::string Out;
+					for (const auto &Line : Lines) {
+						Out += Line;
+						Out.push_back('\n');
+					}
+					return Out;
+				}
+				int CountLinesWithAll(const std::string &a, const std::string &b,
+									  const std::string &c) {
+					std::lock_guard L(M);
+					int count = 0;
+					for (const auto &Line : Lines) {
+						if (Line.find(a) != std::string::npos &&
+							Line.find(b) != std::string::npos &&
+							Line.find(c) != std::string::npos) {
+							++count;
+						}
+					}
+					return count;
+				}
+				void Clear() {
+					std::lock_guard L(M);
+					Lines.clear();
+				}
+			};
+			Poco::AutoPtr<CaptureChannel> capChannel(new CaptureChannel);
+			auto &kafkaLogger = KafkaManager()->Logger();
+			auto prevChannel = kafkaLogger.getChannel();
+			auto prevLevel = kafkaLogger.getLevel();
+			struct F29State {
+				Poco::Event AllowStage;
+				Poco::Event KafkaDone;
+				std::mutex DoneMtx;
+				std::string ExpectedCmdUUID;
+				std::atomic<int> InjectCount{0};
+			};
+			auto f29State = std::make_shared<F29State>();
+			f29State->AllowStage.set();
+
+			struct LogRestoreGuard {
+				Poco::Logger &Log;
+				Poco::AutoPtr<Poco::Channel> PrevCh;
+				int PrevLvl;
+				std::shared_ptr<F29State> State;
+				~LogRestoreGuard() {
+					State->AllowStage.set();
+					CommandManager()->SetConfigureKafkaCompleteHookForTest(nullptr);
+					SetConfigureKafkaFailureHookForTest(nullptr);
+					SetConfigureKafkaLogHookForTest(nullptr);
+					Log.setChannel(PrevCh);
+					Log.setLevel(PrevLvl);
+				}
+			} logGuard{kafkaLogger, prevChannel, prevLevel, f29State};
+			kafkaLogger.setChannel(capChannel);
+			kafkaLogger.setLevel(Poco::Message::PRIO_WARNING);
+
+			auto runF22 = [&](ConfigureKafkaFailureStage failStage) {
+				f29State->AllowStage.reset();
+				f29State->KafkaDone.reset();
+				f29State->InjectCount.store(0, std::memory_order_release);
+
+				SetConfigureKafkaFailureHookForTest(
+					[f29State, failStage](ConfigureKafkaFailureStage stage) {
+						if (stage == failStage) {
+							(void)f29State->AllowStage.tryWait(5000);
+							f29State->InjectCount.fetch_add(1, std::memory_order_acq_rel);
+							throw Poco::RuntimeException("SYNTHETIC_SECRET_MARKER_F27");
+						}
+					});
+				CommandManager()->SetConfigureKafkaCompleteHookForTest(
+					[f29State](const std::string &cmdUUID) {
+						std::lock_guard L(f29State->DoneMtx);
+						if (f29State->ExpectedCmdUUID.empty() ||
+							cmdUUID == f29State->ExpectedCmdUUID) {
+							f29State->KafkaDone.set();
+						}
+					});
+
+				const auto idx = f22Conn->FrameCount();
+				HttpResponse resp{};
+				Worker post([&] {
+					resp = Post(f22Serial, "configure", ConfigureOptions + When(0));
+				});
+				const auto frame = f22Conn->WaitForFrame(idx);
+				const auto uuid =
+					frame.payload->getObject("params")->getValue<std::uint64_t>("uuid");
+				f22Conn->Respond(frame, ConfigureReply(frame, 0, "Applied"));
+
+				// F29: Let HTTP finish BEFORE the target Kafka stage proceeds.
+				post.Finish();
+				{
+					std::lock_guard L(f29State->DoneMtx);
+					f29State->ExpectedCmdUUID = resp.body->getValue<std::string>("UUID");
+				}
+				f29State->AllowStage.set();
+				Check(f29State->KafkaDone.tryWait(5000),
+					  "Kafka publication did not finish for " +
+						  resp.body->getValue<std::string>("UUID"));
+				Check(f29State->InjectCount.load(std::memory_order_acquire) == 1,
+					  "intended command must hit injected failure exactly once");
+				SetConfigureKafkaFailureHookForTest(nullptr);
+				CommandManager()->SetConfigureKafkaCompleteHookForTest(nullptr);
+				return std::pair{resp, uuid};
+			};
+
+			const auto [prepResp, prepUUID] = runF22(ConfigureKafkaFailureStage::Prepare);
+			Check(prepResp.status == OK &&
+					  prepResp.body->getValue<std::string>("status") == "completed" &&
+					  DeviceRecord(f22Serial).UUID == prepUUID &&
+					  DeviceRecord(f22Serial).pendingUUID == 0,
+				  "Kafka prepare exception must not crash or lose committed state");
+
+			const auto [serResp, serUUID] = runF22(ConfigureKafkaFailureStage::Serialize);
+			Check(serResp.status == OK && serResp.body->getValue<std::string>("status") == "completed" &&
+					  DeviceRecord(f22Serial).UUID == serUUID &&
+					  DeviceRecord(f22Serial).pendingUUID == 0,
+				  "Kafka serialize exception must not crash or lose committed state");
+
+			const auto [enqResp, enqUUID] = runF22(ConfigureKafkaFailureStage::Enqueue);
+			Check(enqResp.status == OK && enqResp.body->getValue<std::string>("status") == "completed" &&
+					  DeviceRecord(f22Serial).UUID == enqUUID &&
+					  DeviceRecord(f22Serial).pendingUUID == 0,
+				  "Kafka enqueue exception must not crash or lose committed state");
+
+			const auto captured = capChannel->Joined();
+			const auto prepId = prepResp.body->getValue<std::string>("UUID");
+			const auto serId = serResp.body->getValue<std::string>("UUID");
+			const auto enqId = enqResp.body->getValue<std::string>("UUID");
+			Check(captured.find("SYNTHETIC_SECRET_MARKER_F27") == std::string::npos,
+				  "raw exception text must not leak into Kafka failure diagnostics");
+			Check(capChannel->CountLinesWithAll(f22Serial, prepId, "prepare") == 1 &&
+					  capChannel->CountLinesWithAll(f22Serial, serId, "serialize") == 1 &&
+					  capChannel->CountLinesWithAll(f22Serial, enqId, "enqueue") == 1 &&
+					  capChannel->CountLinesWithAll(f22Serial, prepId, "serialize") == 0,
+				  "each Kafka failure record must match its own serial, commandUUID, and stage");
+
+			// Diagnostic logging failure itself must not escape or retry.
+			f29State->AllowStage.reset();
+			f29State->KafkaDone.reset();
+			f29State->InjectCount.store(0, std::memory_order_release);
+			{
+				std::lock_guard L(f29State->DoneMtx);
+				f29State->ExpectedCmdUUID.clear();
+			}
+			SetConfigureKafkaFailureHookForTest([f29State](ConfigureKafkaFailureStage stage) {
+				if (stage == ConfigureKafkaFailureStage::Serialize) {
+					(void)f29State->AllowStage.tryWait(5000);
+					f29State->InjectCount.fetch_add(1, std::memory_order_acq_rel);
+					throw std::runtime_error("SYNTHETIC_SECRET_MARKER_F27");
+				}
+			});
+			SetConfigureKafkaLogHookForTest(
+				[]() { throw std::runtime_error("simulated log formatting failure"); });
+			CommandManager()->SetConfigureKafkaCompleteHookForTest(
+				[f29State](const std::string &) { f29State->KafkaDone.set(); });
+			const auto [logFailResp, logFailUUID] = [&]() {
+				const auto idx = f22Conn->FrameCount();
+				HttpResponse resp{};
+				Worker post([&] {
+					resp = Post(f22Serial, "configure", ConfigureOptions + When(0));
+				});
+				const auto frame = f22Conn->WaitForFrame(idx);
+				const auto uuid =
+					frame.payload->getObject("params")->getValue<std::uint64_t>("uuid");
+				f22Conn->Respond(frame, ConfigureReply(frame, 0, "Applied"));
+				post.Finish();
+				f29State->AllowStage.set();
+				Check(f29State->KafkaDone.tryWait(5000),
+					  "logging failure Kafka handling did not complete");
+				return std::pair{resp, uuid};
+			}();
+			SetConfigureKafkaFailureHookForTest(nullptr);
+			SetConfigureKafkaLogHookForTest(nullptr);
+			CommandManager()->SetConfigureKafkaCompleteHookForTest(nullptr);
+			Check(f29State->InjectCount.load(std::memory_order_acquire) == 1 &&
+					  logFailResp.status == OK && DeviceRecord(f22Serial).UUID == logFailUUID,
+				  "secondary logging failure must not escape or trigger retry");
+
+			// Subsequent normal command succeeds and completes Kafka BEFORE installing next hooks.
+			f29State->KafkaDone.reset();
+			CommandManager()->SetConfigureKafkaCompleteHookForTest(
+				[f29State](const std::string &) { f29State->KafkaDone.set(); });
+			const auto nextIdx = f22Conn->FrameCount();
+			HttpResponse nextResp{};
+			Worker nextPost([&] {
+				nextResp = Post(f22Serial, "configure", ConfigureOptions + When(0));
+			});
+			const auto nextFrame = f22Conn->WaitForFrame(nextIdx);
+			const auto nextUUID =
+				nextFrame.payload->getObject("params")->getValue<std::uint64_t>("uuid");
+			f22Conn->Respond(nextFrame, ConfigureReply(nextFrame, 0, "Applied"));
+			nextPost.Finish();
+			Check(f29State->KafkaDone.tryWait(5000),
+				  "subsequent normal command did not finish Kafka processing");
+			CommandManager()->SetConfigureKafkaCompleteHookForTest(nullptr);
+			Check(nextResp.status == OK && DeviceRecord(f22Serial).UUID == nextUUID,
+				  "next command must succeed after contained Kafka failure");
+
+			// Suppression check: emit_non_success=false skips Serialize/Enqueue with zero failure logs.
+			capChannel->Clear();
+			auto &cfg = Poco::Util::Application::instance().config();
+			cfg.setBool("configure.kafka.emit_non_success", false);
+			std::atomic<bool> reachedSerializeOrEnqueue{false};
+			SetConfigureKafkaFailureHookForTest(
+				[&reachedSerializeOrEnqueue](ConfigureKafkaFailureStage stage) {
+					if (stage == ConfigureKafkaFailureStage::Serialize ||
+						stage == ConfigureKafkaFailureStage::Enqueue) {
+						reachedSerializeOrEnqueue.store(true, std::memory_order_release);
+					}
+				});
+			EmitConfigureTimeoutKafkaEvent(f22Serial, Utils::Now(), "suppressed-cmd", 12345);
+			SetConfigureKafkaFailureHookForTest(nullptr);
+			cfg.remove("configure.kafka.emit_non_success");
+			Check(!reachedSerializeOrEnqueue.load(std::memory_order_acquire) &&
+					  capChannel->Joined().empty(),
+				  "emit_non_success=false must suppress non-success Kafka without failure logs");
+
+			// Timeout batch continuation: failure on 1st item must not stop 2nd item.
+			std::atomic<int> timeoutAttempts{0};
+			SetConfigureKafkaFailureHookForTest([&timeoutAttempts](ConfigureKafkaFailureStage stage) {
+				if (stage == ConfigureKafkaFailureStage::Enqueue) {
+					if (timeoutAttempts.fetch_add(1, std::memory_order_acq_rel) == 0) {
+						throw std::runtime_error("Simulated timeout enqueue failure");
+					}
+				}
+			});
+			GWObjects::CommandDetails t1, t2;
+			t1.UUID = MicroServiceCreateUUID();
+			t2.UUID = MicroServiceCreateUUID();
+			t1.SerialNumber = t2.SerialNumber = f22Serial;
+			t1.Command = t2.Command = uCentralProtocol::CONFIGURE;
+			t1.SubmittedBy = t2.SubmittedBy = "test";
+			t1.Submitted = t2.Submitted = Utils::Now() - CommandManager()->CommandTimeout() - 10;
+			t1.Executed = t2.Executed = t1.Submitted;
+			t1.Details = t2.Details = R"({"serial":")" + f22Serial + R"(","uuid":999,"when":0,"config":{"uuid":999}})";
+			Check(StorageService()->AddCommand(f22Serial, t1,
+											   Storage::CommandExecutionType::COMMAND_EXECUTED, true) &&
+					  StorageService()->AddCommand(
+						  f22Serial, t2, Storage::CommandExecutionType::COMMAND_EXECUTED, true),
+				  "could not seed timedout configure commands");
+			StorageService()->RemoveTimedOutCommands();
+			SetConfigureKafkaFailureHookForTest(nullptr);
+			Check(CommandRecord(t1.UUID).Status == "timedout" &&
+					  CommandRecord(t2.UUID).Status == "timedout" &&
+					  timeoutAttempts.load(std::memory_order_acquire) == 2,
+				  "timeout batch must commit both commands and attempt Kafka for the 2nd after 1st fails");
+		}
 	}
 
 	void TestPersistenceFailurePreservesAck(Gateway &gateway, const std::string &dbPath) {
@@ -2025,6 +2940,7 @@ int main(int argc, char **argv) {
 		TestOverlappingRequests(gateway);
 		TestAcknowledgementTimeout(gateway);
 		TestPersistenceFailurePreservesAck(gateway, dbPath);
+		TestMduConfigureLifecycle(gateway);
 	} catch (const Poco::Exception &e) {
 		std::cerr << e.displayText() << '\n';
 		return 1;

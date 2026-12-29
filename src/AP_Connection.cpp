@@ -73,7 +73,8 @@ namespace OpenWifi {
 		} else if (Message->has(uCentralProtocol::ID) &&
 				   CommandManager()->CompleteOnlineOnlyReply(SerialNumberInt_, Message)) {
 			poco_trace(Logger_, fmt::format("RPC-RESULT({}): payload: {}", CId_, Payload));
-		} else if (HasJSONRPC && Message->has(uCentralProtocol::RESULT) &&
+		} else if (HasJSONRPC &&
+				   (Message->has(uCentralProtocol::RESULT) || Message->has(uCentralProtocol::ERROR)) &&
 				   Message->has(uCentralProtocol::ID)) {
 			poco_trace(Logger_, fmt::format("RPC-RESULT({}): payload: {}", CId_, Payload));
 			ProcessJSONRPCResult(Message);

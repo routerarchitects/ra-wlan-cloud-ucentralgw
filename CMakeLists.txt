@@ -168,6 +168,7 @@ add_library(owgw_core OBJECT
         src/AP_WS_Server.cpp src/AP_WS_Server.h
         src/StorageService.cpp src/StorageService.h
         src/CommandManager.cpp src/CommandManager.h
+        src/ConfigureOutcomeEvaluator.cpp src/ConfigureOutcomeEvaluator.h
         src/CentralConfig.cpp src/CentralConfig.h
         src/FileUploader.cpp src/FileUploader.h
         src/OUIServer.cpp src/OUIServer.h
@@ -290,4 +291,17 @@ if(BUILD_TESTING AND NOT SMALL_BUILD)
     add_executable(online_only_upgrade_test tests/online_only_upgrade_test.cpp)
     target_link_libraries(online_only_upgrade_test PRIVATE owgw_core)
     add_test(NAME online_only_upgrade_test COMMAND online_only_upgrade_test)
+
+    add_executable(configure_outcome_test
+            tests/configure_outcome_test.cpp
+            src/ConfigureOutcomeEvaluator.cpp
+    )
+    target_link_libraries(configure_outcome_test PRIVATE
+            ${Poco_LIBRARIES}
+            fmt::fmt
+    )
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(configure_outcome_test PRIVATE PocoJSON)
+    endif()
+    add_test(NAME configure_outcome_test COMMAND configure_outcome_test)
 endif()

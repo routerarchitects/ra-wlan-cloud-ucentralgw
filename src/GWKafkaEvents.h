@@ -4,8 +4,16 @@
 
 #pragma once
 
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <sstream>
 #include <string>
+#include <utility>
+#include <vector>
 
+#include <ConfigureOutcomeEvaluator.h>
+#include <Poco/JSON/Array.h>
 #include <Poco/JSON/Object.h>
 #include <RESTObjects/RESTAPI_GWobjects.h>
 #include <framework/KafkaManager.h>
@@ -47,31 +55,56 @@ namespace OpenWifi {
 		std::string oldFirmware_, newFirmware_;
 	};
 
+	struct ConfigurationChangeKafkaDetails {
+		std::string CommandUUID;
+		std::uint64_t ConfigurationUUID = 0;
+		std::string EventId;
+		std::string Status;
+		std::optional<std::int64_t> ErrorCode;
+		std::string ErrorText;
+	};
+
 	class DeviceConfigurationChangeKafkaEvent : public GWKafkaEvents {
 	  public:
 		DeviceConfigurationChangeKafkaEvent(std::uint64_t serialNumber,
 											std::uint64_t timestamp,
 											const Poco::JSON::Object::Ptr config)
-			: GWKafkaEvents(serialNumber, "unit.configuration_change", timestamp), config_(config) {
-		}
+			: GWKafkaEvents(serialNumber, "unit.configuration_change", timestamp),
+			  config_(config) {}
 
-		~DeviceConfigurationChangeKafkaEvent() {
-			if(config_!= nullptr) {
-				std::ostringstream os;
-				config_->stringify(os);
-				if(os.str().size()> KafkaManager()->KafkaManagerMaximumPayloadSize()) {
-					payload_->set("configuration", "{}");
-					payload_->set("configurationTooBig", true);
-				} else {
-					payload_->set("configuration", *config_);
-				}
-			}
-			Send();
-		}
+		DeviceConfigurationChangeKafkaEvent(std::uint64_t serialNumber,
+											std::uint64_t timestamp,
+											const Poco::JSON::Object::Ptr config,
+											ConfigurationChangeKafkaDetails details)
+			: GWKafkaEvents(serialNumber, "unit.configuration_change", timestamp),
+			  config_(config), details_(std::move(details)) {}
 
-	  private:
+		void PopulatePayload(std::uint64_t maxPayloadSize);
+		[[nodiscard]] bool ShouldEmit() const;
+		[[nodiscard]] bool Publish() noexcept;
+		[[nodiscard]] const Poco::JSON::Object::Ptr &Payload() const { return payload_; }
+
+		~DeviceConfigurationChangeKafkaEvent();
+
+	private:
 		Poco::JSON::Object::Ptr config_;
+		ConfigurationChangeKafkaDetails details_;
+		bool published_ = false;
 	};
+
+	enum class ConfigureKafkaFailureStage { Prepare, Serialize, Enqueue };
+	void SetConfigureKafkaFailureHookForTest(std::function<void(ConfigureKafkaFailureStage)> Hook);
+	void SetConfigureKafkaLogHookForTest(std::function<void()> Hook);
+
+	void EmitConfigureOutcomeKafkaEvent(const std::string &serialNumber, std::uint64_t timestamp,
+										const std::string &commandUUID,
+										std::uint64_t configurationUUID,
+										const ConfigureOutcomeDecision &decision,
+										const Poco::JSON::Object::Ptr &config);
+
+	void EmitConfigureTimeoutKafkaEvent(const std::string &serialNumber, std::uint64_t timestamp,
+										const std::string &commandUUID,
+										std::uint64_t configurationUUID);
 
 	class DeviceBlacklistedKafkaEvent : public GWKafkaEvents {
 	  public:

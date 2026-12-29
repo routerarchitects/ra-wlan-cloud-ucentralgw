@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <future>
@@ -31,6 +32,7 @@
 #include "fmt/format.h"
 #include "framework/SubSystemServer.h"
 
+#include "ConfigureOutcomeEvaluator.h"
 #include "RESTObjects/RESTAPI_GWobjects.h"
 
 namespace OpenWifi {
@@ -86,6 +88,7 @@ namespace OpenWifi {
 				std::chrono::high_resolution_clock::now();
 			std::shared_ptr<promise_type_t> rpc_entry;
 			bool Deferred = false;
+			bool StrictConfigure = false;
 		};
 
 		struct RPCResponse {
@@ -128,9 +131,9 @@ namespace OpenWifi {
 					const std::string &Method, const Poco::JSON::Object &Params,
 					const std::string &UUID, bool &Sent, bool rpc, bool Deferred,
 					std::chrono::milliseconds WaitTimeInMs = std::chrono::milliseconds{30000},
-					bool OnlineOnly = false) {
+					bool OnlineOnly = false, bool StrictConfigure = false) {
 			return PostCommand(RPC_ID, Command, SerialNumber, Method, Params, UUID, false, false,
-							   Sent, rpc, Deferred, WaitTimeInMs, OnlineOnly);
+							   Sent, rpc, Deferred, WaitTimeInMs, OnlineOnly, StrictConfigure);
 		}
 
 		std::shared_ptr<promise_type_t>
@@ -189,6 +192,32 @@ namespace OpenWifi {
 
 		bool FireAndForget(const std::string &SerialNumber, const std::string &Method,
 						   const Poco::JSON::Object &Params);
+
+		void SetConfigureResolveHookForTest(std::function<void()> Hook) {
+			std::lock_guard Lock(TestHookMutex_);
+			OnBeforeConfigureResolveForTest_ = std::move(Hook);
+			UpdateHasTestHooksLocked();
+		}
+		void SetConfigureKafkaHookForTest(std::function<void()> Hook) {
+			std::lock_guard Lock(TestHookMutex_);
+			OnBeforeConfigureKafkaForTest_ = std::move(Hook);
+			UpdateHasTestHooksLocked();
+		}
+		void SetConfigureKafkaCompleteHookForTest(
+			std::function<void(const std::string &)> Hook) {
+			std::lock_guard Lock(TestHookMutex_);
+			OnAfterConfigureKafkaForTest_ = std::move(Hook);
+			UpdateHasTestHooksLocked();
+		}
+		void SetReserveHookForTest(std::function<void(const std::string &)> Hook) {
+			std::lock_guard Lock(TestHookMutex_);
+			OnBeforeReserveForTest_ = std::move(Hook);
+			UpdateHasTestHooksLocked();
+		}
+		[[nodiscard]] bool IsLockedForTest() const {
+			std::unique_lock Lock(LocalMutex_, std::try_to_lock);
+			return !Lock.owns_lock();
+		}
 	  private:
 		struct ReservedCommand {
 			std::string UUID;
@@ -226,17 +255,44 @@ namespace OpenWifi {
 					const std::string &UUID, bool oneway_rpc, bool disk_only, bool &Sent,
 					bool rpc_call, bool Deferred = false,
 					std::chrono::milliseconds WaitTimeInMs = std::chrono::milliseconds{30000},
-					bool OnlineOnly = false);
+					bool OnlineOnly = false, bool StrictConfigure = false);
 
 		bool FindRunningCommand(std::uint64_t SerialNumber, std::string &UUID,
 								APCommands::Commands &Command) const;
+
+		struct PendingConfigureKafkaOutcome {
+			bool ShouldEmit = false;
+			std::string SerialNumber;
+			std::uint64_t Timestamp = 0;
+			std::string CommandUUID;
+			std::uint64_t ConfigurationUUID = 0;
+			ConfigureOutcomeDecision Decision;
+			Poco::JSON::Object::Ptr Config;
+		};
+
+		mutable std::mutex TestHookMutex_;
+		std::atomic_bool HasTestHooks_{false};
+		std::function<void()> OnBeforeConfigureResolveForTest_;
+		std::function<void()> OnBeforeConfigureKafkaForTest_;
+		std::function<void(const std::string &)> OnAfterConfigureKafkaForTest_;
+		std::function<void(const std::string &)> OnBeforeReserveForTest_;
+
+		void UpdateHasTestHooksLocked() {
+			HasTestHooks_.store(static_cast<bool>(OnBeforeConfigureResolveForTest_) ||
+									static_cast<bool>(OnBeforeConfigureKafkaForTest_) ||
+									static_cast<bool>(OnAfterConfigureKafkaForTest_) ||
+									static_cast<bool>(OnBeforeReserveForTest_),
+								std::memory_order_release);
+		}
 
 		bool CompleteScriptCommand(CommandInfo &Command, const Poco::JSON::Object::Ptr &Payload,
 								   std::chrono::duration<double, std::milli> rpc_execution_time);
 		bool CompleteTelemetryCommand(CommandInfo &Command, const Poco::JSON::Object::Ptr &Payload,
 									  std::chrono::duration<double, std::milli> rpc_execution_time);
-		bool CompleteConfigureCommand(CommandInfo &Command, const Poco::JSON::Object::Ptr &Payload,
-									  std::chrono::duration<double, std::milli> rpc_execution_time);
+		bool CompleteConfigureCommand(const CommandInfo &Command,
+									  const Poco::JSON::Object::Ptr &Payload,
+									  std::chrono::duration<double, std::milli> rpc_execution_time,
+									  PendingConfigureKafkaOutcome &PendingKafka);
 
 		CommandManager() noexcept
 			: SubSystemServer("CommandManager", "CMD-MGR", "command.manager") {}
