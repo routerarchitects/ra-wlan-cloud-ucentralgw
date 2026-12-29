@@ -137,6 +137,16 @@ namespace OpenWifi {
 											PendingKafka.CommandUUID,
 											PendingKafka.ConfigurationUUID, PendingKafka.Decision,
 											PendingKafka.Config);
+										if (HasTestHooks_.load(std::memory_order_acquire)) {
+											std::function<void(const std::string &)> CompleteHook;
+											{
+												std::lock_guard HookLock(TestHookMutex_);
+												CompleteHook = OnAfterConfigureKafkaForTest_;
+											}
+											if (CompleteHook) {
+												CompleteHook(PendingKafka.CommandUUID);
+											}
+										}
 									}
 								} else {
 									StorageService()->CommandCompleted(RPC->second.UUID, Payload,

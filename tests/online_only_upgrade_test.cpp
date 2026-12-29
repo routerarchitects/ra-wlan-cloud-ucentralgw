@@ -33,6 +33,7 @@
 #include "ConfigurationCache.h"
 #include "Daemon.h"
 #include "GWKafkaEvents.h"
+#include "RESTAPI/RESTAPI_RPC.h"
 #include "RESTAPI/RESTAPI_command.h"
 #include "RESTAPI/RESTAPI_commands.h"
 #include "RESTAPI/RESTAPI_device_commandHandler.h"
@@ -2237,8 +2238,9 @@ namespace {
 				  "A must remain current after subsequent online-only upgrade succeeds");
 		}
 
-		// 13. F14/F26: Waiter is notified immediately after unlock BEFORE Kafka publication,
-		//     another device can reserve LocalMutex_ during Kafka pause, and async commands still publish.
+		// 13. F14/F26/F29: Waiter is notified immediately after unlock BEFORE Kafka publication,
+		//     hook state uses shared_ptr & drains in-flight callbacks, HTTP strict=true 400
+		//     mapping is verified while Kafka is paused, and async commands still publish.
 		{
 			std::string s1 = "020000000203";
 			std::string s2 = "020000000204";
@@ -2249,20 +2251,38 @@ namespace {
 			auto &appCfg = Poco::Util::Application::instance().config();
 			appCfg.setInt("configure.timeout", 300);
 
-			auto runPausedKafkaSync = [&](int errCode, const std::string &msg, bool expectedPromoted) {
-				Poco::Event reachedKafka;
-				Poco::Event releaseKafka;
-				struct KafkaHookGuard {
-					Poco::Event &Release;
-					~KafkaHookGuard() {
-						Release.set();
-						CommandManager()->SetConfigureKafkaHookForTest(nullptr);
+			struct KafkaPauseState {
+				Poco::Event Reached;
+				Poco::Event Release;
+				Poco::Event Done;
+				std::atomic<int> InFlight{0};
+				std::atomic<bool> Completed{false};
+			};
+			struct KafkaHookGuard {
+				std::shared_ptr<KafkaPauseState> State;
+				~KafkaHookGuard() {
+					State->Release.set();
+					if (State->InFlight.load(std::memory_order_acquire) > 0) {
+						(void)State->Done.tryWait(5000);
 					}
-				} kGuard{releaseKafka};
+					CommandManager()->SetConfigureKafkaHookForTest(nullptr);
+					CommandManager()->SetConfigureKafkaCompleteHookForTest(nullptr);
+				}
+			};
 
-				CommandManager()->SetConfigureKafkaHookForTest([&] {
-					reachedKafka.set();
-					Check(releaseKafka.tryWait(5000), "F26 kafka hook timed out");
+			auto runPausedKafkaSync = [&](int errCode, const std::string &msg, bool expectedPromoted) {
+				auto state = std::make_shared<KafkaPauseState>();
+				KafkaHookGuard kGuard{state};
+
+				CommandManager()->SetConfigureKafkaHookForTest([state] {
+					state->InFlight.fetch_add(1, std::memory_order_acq_rel);
+					state->Reached.set();
+					(void)state->Release.tryWait(5000);
+				});
+				CommandManager()->SetConfigureKafkaCompleteHookForTest([state](const std::string &) {
+					state->Completed.store(true, std::memory_order_release);
+					state->InFlight.fetch_sub(1, std::memory_order_acq_rel);
+					state->Done.set();
 				});
 
 				const auto idx = c1->FrameCount();
@@ -2273,9 +2293,9 @@ namespace {
 				const auto targetUUID =
 					frame.payload->getObject("params")->getValue<std::uint64_t>("uuid");
 				c1->Respond(frame, ConfigureReply(frame, errCode, msg));
-				Check(reachedKafka.tryWait(5000), "configure did not reach Kafka hook");
+				Check(state->Reached.tryWait(5000), "configure did not reach Kafka hook");
 
-				// F26: HTTP waiter MUST complete while Kafka is still paused (before releaseKafka.set()).
+				// F26: HTTP waiter MUST complete while Kafka is still paused.
 				p.Finish();
 				Check(resp.status == OK &&
 						  resp.body->getValue<std::string>("status") == "completed" &&
@@ -2295,26 +2315,28 @@ namespace {
 				Check(static_cast<bool>(res2),
 					  "another device must acquire LocalMutex_ while Kafka is paused");
 
-				releaseKafka.set();
+				state->Release.set();
+				Check(state->Done.tryWait(5000) && state->Completed.load(),
+					  "Kafka publication did not finish cleanly after release");
 			};
 
 			runPausedKafkaSync(0, "Applied", true);
 			runPausedKafkaSync(2, "Rejected", false);
 
-			// Strict error == 2: waiter wakes before Kafka and persists status="failed", errorCode=2.
+			// Strict ?strict=true error == 2 through RESTAPI_RPC::WaitForCommand: HTTP 400 failed,
+			// errorCode=2 while Kafka is still paused.
 			{
-				Poco::Event reachedKafka;
-				Poco::Event releaseKafka;
-				struct KafkaHookGuard {
-					Poco::Event &Release;
-					~KafkaHookGuard() {
-						Release.set();
-						CommandManager()->SetConfigureKafkaHookForTest(nullptr);
-					}
-				} kGuard{releaseKafka};
-				CommandManager()->SetConfigureKafkaHookForTest([&] {
-					reachedKafka.set();
-					Check(releaseKafka.tryWait(5000), "F26 strict kafka hook timed out");
+				auto state = std::make_shared<KafkaPauseState>();
+				KafkaHookGuard kGuard{state};
+				CommandManager()->SetConfigureKafkaHookForTest([state] {
+					state->InFlight.fetch_add(1, std::memory_order_acq_rel);
+					state->Reached.set();
+					(void)state->Release.tryWait(5000);
+				});
+				CommandManager()->SetConfigureKafkaCompleteHookForTest([state](const std::string &) {
+					state->Completed.store(true, std::memory_order_release);
+					state->InFlight.fetch_sub(1, std::memory_order_acq_rel);
+					state->Done.set();
 				});
 
 				GWObjects::CommandDetails strictCmd;
@@ -2324,52 +2346,87 @@ namespace {
 				strictCmd.SubmittedBy = "test";
 				Poco::JSON::Object strictParams;
 				Check(StorageService()->QueueConfigureCommand(strictCmd, R"({"uuid":1})",
-															  strictParams) &&
-						  StorageService()->StartConfigureDispatch(strictCmd.UUID),
-					  "could not stage strict configure for F26");
+															  strictParams),
+					  "could not stage strict configure for F26/F29");
+
+				struct StrictTestHandler final : public RESTAPI_device_commandHandler {
+					using RESTAPI_device_commandHandler::RESTAPI_device_commandHandler;
+					void SetStrict() { Parameters_.emplace_back("strict", "true"); }
+				};
+				Test::MockHTTPServerResponse rawResp;
+				Test::MockHTTPServerRequest rawReq(rawResp, "{}");
+				rawReq.setMethod(Poco::Net::HTTPRequest::HTTP_POST);
+				rawReq.setURI("/api/v1/device/" + s1 + "/configure?strict=true");
+				RESTAPIHandler::BindingMap bindings;
+				RESTAPIHandler::ParseBindings(
+					"/api/v1/device/" + s1 + "/configure",
+					RESTAPI_device_commandHandler::PathName(), bindings);
+				RESTAPI_GenericServerAccounting accounting;
+				StrictTestHandler strictHandler(bindings, Poco::Logger::root(), accounting, 1,
+												true);
+				strictHandler.SetStrict();
+
 				const auto idx = c1->FrameCount();
-				bool sent = false;
-				auto strictPromise = CommandManager()->PostCommand(
-					CommandManager()->Next_RPC_ID(), APCommands::Commands::configure, s1,
-					uCentralProtocol::CONFIGURE, strictParams, strictCmd.UUID, sent, true, false,
-					5000ms, false, true);
-				Check(sent && strictPromise != nullptr, "could not send strict configure for F26");
-				StorageService()->MarkConfigureSent(strictCmd.UUID);
-				auto strictFuture = strictPromise->get_future();
-				const auto frame = c1->WaitForFrame(idx);
 				const auto beforeStrict = DeviceRecord(s1).UUID;
+				Worker strictWorker([&] {
+					RESTAPI_RPC::WaitForCommand(
+						CommandManager()->Next_RPC_ID(), APCommands::Commands::configure, true,
+						strictCmd, strictParams, rawReq, rawResp, 5000ms, nullptr, &strictHandler,
+						Poco::Logger::root());
+				});
+				const auto frame = c1->WaitForFrame(idx);
 				c1->Respond(frame, ConfigureReply(frame, 2, "Strict reject"));
-				Check(reachedKafka.tryWait(5000), "strict configure did not reach Kafka hook");
-				Check(strictFuture.wait_for(500ms) == std::future_status::ready,
-					  "strict waiter must wake before Kafka releases");
-				const auto rec = CommandRecord(strictCmd.UUID);
-				Check(rec.Status == "failed" && rec.ErrorCode == 2 &&
+				Check(state->Reached.tryWait(5000), "strict configure did not reach Kafka hook");
+				strictWorker.Finish();
+
+				const auto strictJson = Parse(rawResp.Body());
+				Check(rawResp.getStatus() == BadRequest &&
+						  strictJson->getValue<std::string>("status") == "failed" &&
+						  strictJson->getValue<std::uint64_t>("errorCode") == 2 &&
 						  DeviceRecord(s1).UUID == beforeStrict &&
 						  DeviceRecord(s1).pendingUUID == 0,
-					  "strict error=2 must persist failed and clear pending before Kafka releases");
-				releaseKafka.set();
+					  "strict ?strict=true error=2 must return HTTP 400 failed before Kafka releases");
+				state->Release.set();
+				Check(state->Done.tryWait(5000) && state->Completed.load(),
+					  "strict Kafka publication did not finish cleanly");
 			}
 
-			// Async command without a waiter still publishes Kafka outcome.
+			// Async command without a waiter still publishes Kafka outcome, and guard drains
+			// cleanly even if exited while paused.
 			{
-				Poco::Event reachedAsyncKafka;
-				CommandManager()->SetConfigureKafkaHookForTest([&] { reachedAsyncKafka.set(); });
-				GWObjects::CommandDetails asyncCmd;
-				asyncCmd.UUID = MicroServiceCreateUUID();
-				asyncCmd.SerialNumber = s1;
-				asyncCmd.Command = uCentralProtocol::CONFIGURE;
-				asyncCmd.SubmittedBy = "test";
-				Poco::JSON::Object asyncParams;
-				Check(StorageService()->QueueConfigureCommand(asyncCmd, R"({"uuid":1})",
-															  asyncParams),
-					  "could not queue async configure for F26");
-				const auto idx = c1->FrameCount();
-				RunScheduler();
-				const auto asyncFrame = c1->WaitForFrame(idx);
-				c1->Respond(asyncFrame, ConfigureReply(asyncFrame, 0, "Async OK"));
-				Check(reachedAsyncKafka.tryWait(5000),
-					  "async configure without waiter must still publish Kafka outcome");
-				CommandManager()->SetConfigureKafkaHookForTest(nullptr);
+				auto state = std::make_shared<KafkaPauseState>();
+				{
+					KafkaHookGuard kGuard{state};
+					CommandManager()->SetConfigureKafkaHookForTest([state] {
+						state->InFlight.fetch_add(1, std::memory_order_acq_rel);
+						state->Reached.set();
+						(void)state->Release.tryWait(5000);
+					});
+					CommandManager()->SetConfigureKafkaCompleteHookForTest(
+						[state](const std::string &) {
+							state->Completed.store(true, std::memory_order_release);
+							state->InFlight.fetch_sub(1, std::memory_order_acq_rel);
+							state->Done.set();
+						});
+					GWObjects::CommandDetails asyncCmd;
+					asyncCmd.UUID = MicroServiceCreateUUID();
+					asyncCmd.SerialNumber = s1;
+					asyncCmd.Command = uCentralProtocol::CONFIGURE;
+					asyncCmd.SubmittedBy = "test";
+					Poco::JSON::Object asyncParams;
+					Check(StorageService()->QueueConfigureCommand(asyncCmd, R"({"uuid":1})",
+																  asyncParams),
+						  "could not queue async configure for F26");
+					const auto idx = c1->FrameCount();
+					RunScheduler();
+					const auto asyncFrame = c1->WaitForFrame(idx);
+					c1->Respond(asyncFrame, ConfigureReply(asyncFrame, 0, "Async OK"));
+					Check(state->Reached.tryWait(5000),
+						  "async configure without waiter must still reach Kafka publish");
+					// Intentionally exit kGuard while callback is paused to verify bounded drain.
+				}
+				Check(state->Completed.load(),
+					  "KafkaHookGuard must release and drain paused async callback on scope exit");
 			}
 
 			appCfg.remove("configure.timeout");
@@ -2446,26 +2503,55 @@ namespace {
 			auto &kafkaLogger = KafkaManager()->Logger();
 			auto prevChannel = kafkaLogger.getChannel();
 			auto prevLevel = kafkaLogger.getLevel();
+			struct F29State {
+				Poco::Event AllowStage;
+				Poco::Event KafkaDone;
+				std::mutex DoneMtx;
+				std::string ExpectedCmdUUID;
+				std::atomic<int> InjectCount{0};
+			};
+			auto f29State = std::make_shared<F29State>();
+			f29State->AllowStage.set();
+
 			struct LogRestoreGuard {
 				Poco::Logger &Log;
 				Poco::AutoPtr<Poco::Channel> PrevCh;
 				int PrevLvl;
+				std::shared_ptr<F29State> State;
 				~LogRestoreGuard() {
-					Log.setChannel(PrevCh);
-					Log.setLevel(PrevLvl);
+					State->AllowStage.set();
+					CommandManager()->SetConfigureKafkaCompleteHookForTest(nullptr);
 					SetConfigureKafkaFailureHookForTest(nullptr);
 					SetConfigureKafkaLogHookForTest(nullptr);
+					Log.setChannel(PrevCh);
+					Log.setLevel(PrevLvl);
 				}
-			} logGuard{kafkaLogger, prevChannel, prevLevel};
+			} logGuard{kafkaLogger, prevChannel, prevLevel, f29State};
 			kafkaLogger.setChannel(capChannel);
 			kafkaLogger.setLevel(Poco::Message::PRIO_WARNING);
 
 			auto runF22 = [&](ConfigureKafkaFailureStage failStage) {
-				SetConfigureKafkaFailureHookForTest([failStage](ConfigureKafkaFailureStage stage) {
-					if (stage == failStage) {
-						throw Poco::RuntimeException("SYNTHETIC_SECRET_MARKER_F27");
-					}
-				});
+				f29State->AllowStage.reset();
+				f29State->KafkaDone.reset();
+				f29State->InjectCount.store(0, std::memory_order_release);
+
+				SetConfigureKafkaFailureHookForTest(
+					[f29State, failStage](ConfigureKafkaFailureStage stage) {
+						if (stage == failStage) {
+							(void)f29State->AllowStage.tryWait(5000);
+							f29State->InjectCount.fetch_add(1, std::memory_order_acq_rel);
+							throw Poco::RuntimeException("SYNTHETIC_SECRET_MARKER_F27");
+						}
+					});
+				CommandManager()->SetConfigureKafkaCompleteHookForTest(
+					[f29State](const std::string &cmdUUID) {
+						std::lock_guard L(f29State->DoneMtx);
+						if (f29State->ExpectedCmdUUID.empty() ||
+							cmdUUID == f29State->ExpectedCmdUUID) {
+							f29State->KafkaDone.set();
+						}
+					});
+
 				const auto idx = f22Conn->FrameCount();
 				HttpResponse resp{};
 				Worker post([&] {
@@ -2475,8 +2561,21 @@ namespace {
 				const auto uuid =
 					frame.payload->getObject("params")->getValue<std::uint64_t>("uuid");
 				f22Conn->Respond(frame, ConfigureReply(frame, 0, "Applied"));
+
+				// F29: Let HTTP finish BEFORE the target Kafka stage proceeds.
 				post.Finish();
+				{
+					std::lock_guard L(f29State->DoneMtx);
+					f29State->ExpectedCmdUUID = resp.body->getValue<std::string>("UUID");
+				}
+				f29State->AllowStage.set();
+				Check(f29State->KafkaDone.tryWait(5000),
+					  "Kafka publication did not finish for " +
+						  resp.body->getValue<std::string>("UUID"));
+				Check(f29State->InjectCount.load(std::memory_order_acquire) == 1,
+					  "intended command must hit injected failure exactly once");
 				SetConfigureKafkaFailureHookForTest(nullptr);
+				CommandManager()->SetConfigureKafkaCompleteHookForTest(nullptr);
 				return std::pair{resp, uuid};
 			};
 
@@ -2505,21 +2604,34 @@ namespace {
 			Check(captured.find(f22Serial) != std::string::npos &&
 					  captured.find(prepResp.body->getValue<std::string>("UUID")) !=
 						  std::string::npos &&
+					  captured.find(serResp.body->getValue<std::string>("UUID")) !=
+						  std::string::npos &&
+					  captured.find(enqResp.body->getValue<std::string>("UUID")) !=
+						  std::string::npos &&
 					  captured.find("prepare") != std::string::npos &&
 					  captured.find("serialize") != std::string::npos &&
 					  captured.find("enqueue") != std::string::npos,
-				  "safe Kafka failure log must include serial, commandUUID, and stage");
+				  "safe Kafka failure log must include serial, each commandUUID, and stage");
 
 			// Diagnostic logging failure itself must not escape or retry.
-			int logFailAttempts = 0;
-			SetConfigureKafkaFailureHookForTest([&](ConfigureKafkaFailureStage stage) {
+			f29State->AllowStage.reset();
+			f29State->KafkaDone.reset();
+			f29State->InjectCount.store(0, std::memory_order_release);
+			{
+				std::lock_guard L(f29State->DoneMtx);
+				f29State->ExpectedCmdUUID.clear();
+			}
+			SetConfigureKafkaFailureHookForTest([f29State](ConfigureKafkaFailureStage stage) {
 				if (stage == ConfigureKafkaFailureStage::Serialize) {
-					++logFailAttempts;
+					(void)f29State->AllowStage.tryWait(5000);
+					f29State->InjectCount.fetch_add(1, std::memory_order_acq_rel);
 					throw std::runtime_error("SYNTHETIC_SECRET_MARKER_F27");
 				}
 			});
 			SetConfigureKafkaLogHookForTest(
 				[]() { throw std::runtime_error("simulated log formatting failure"); });
+			CommandManager()->SetConfigureKafkaCompleteHookForTest(
+				[f29State](const std::string &) { f29State->KafkaDone.set(); });
 			const auto [logFailResp, logFailUUID] = [&]() {
 				const auto idx = f22Conn->FrameCount();
 				HttpResponse resp{};
@@ -2531,15 +2643,22 @@ namespace {
 					frame.payload->getObject("params")->getValue<std::uint64_t>("uuid");
 				f22Conn->Respond(frame, ConfigureReply(frame, 0, "Applied"));
 				post.Finish();
+				f29State->AllowStage.set();
+				Check(f29State->KafkaDone.tryWait(5000),
+					  "logging failure Kafka handling did not complete");
 				return std::pair{resp, uuid};
 			}();
 			SetConfigureKafkaFailureHookForTest(nullptr);
 			SetConfigureKafkaLogHookForTest(nullptr);
-			Check(logFailAttempts == 1 && logFailResp.status == OK &&
-					  DeviceRecord(f22Serial).UUID == logFailUUID,
+			CommandManager()->SetConfigureKafkaCompleteHookForTest(nullptr);
+			Check(f29State->InjectCount.load(std::memory_order_acquire) == 1 &&
+					  logFailResp.status == OK && DeviceRecord(f22Serial).UUID == logFailUUID,
 				  "secondary logging failure must not escape or trigger retry");
 
-			// Subsequent normal command succeeds after contained Kafka failures.
+			// Subsequent normal command succeeds and completes Kafka BEFORE installing next hooks.
+			f29State->KafkaDone.reset();
+			CommandManager()->SetConfigureKafkaCompleteHookForTest(
+				[f29State](const std::string &) { f29State->KafkaDone.set(); });
 			const auto nextIdx = f22Conn->FrameCount();
 			HttpResponse nextResp{};
 			Worker nextPost([&] {
@@ -2550,6 +2669,9 @@ namespace {
 				nextFrame.payload->getObject("params")->getValue<std::uint64_t>("uuid");
 			f22Conn->Respond(nextFrame, ConfigureReply(nextFrame, 0, "Applied"));
 			nextPost.Finish();
+			Check(f29State->KafkaDone.tryWait(5000),
+				  "subsequent normal command did not finish Kafka processing");
+			CommandManager()->SetConfigureKafkaCompleteHookForTest(nullptr);
 			Check(nextResp.status == OK && DeviceRecord(f22Serial).UUID == nextUUID,
 				  "next command must succeed after contained Kafka failure");
 
@@ -2557,25 +2679,26 @@ namespace {
 			capChannel->Clear();
 			auto &cfg = Poco::Util::Application::instance().config();
 			cfg.setBool("configure.kafka.emit_non_success", false);
-			bool reachedSerializeOrEnqueue = false;
-			SetConfigureKafkaFailureHookForTest([&](ConfigureKafkaFailureStage stage) {
-				if (stage == ConfigureKafkaFailureStage::Serialize ||
-					stage == ConfigureKafkaFailureStage::Enqueue) {
-					reachedSerializeOrEnqueue = true;
-				}
-			});
+			std::atomic<bool> reachedSerializeOrEnqueue{false};
+			SetConfigureKafkaFailureHookForTest(
+				[&reachedSerializeOrEnqueue](ConfigureKafkaFailureStage stage) {
+					if (stage == ConfigureKafkaFailureStage::Serialize ||
+						stage == ConfigureKafkaFailureStage::Enqueue) {
+						reachedSerializeOrEnqueue.store(true, std::memory_order_release);
+					}
+				});
 			EmitConfigureTimeoutKafkaEvent(f22Serial, Utils::Now(), "suppressed-cmd", 12345);
 			SetConfigureKafkaFailureHookForTest(nullptr);
 			cfg.remove("configure.kafka.emit_non_success");
-			Check(!reachedSerializeOrEnqueue && capChannel->Joined().empty(),
+			Check(!reachedSerializeOrEnqueue.load(std::memory_order_acquire) &&
+					  capChannel->Joined().empty(),
 				  "emit_non_success=false must suppress non-success Kafka without failure logs");
 
 			// Timeout batch continuation: failure on 1st item must not stop 2nd item.
-			int timeoutAttempts = 0;
-			SetConfigureKafkaFailureHookForTest([&](ConfigureKafkaFailureStage stage) {
+			std::atomic<int> timeoutAttempts{0};
+			SetConfigureKafkaFailureHookForTest([&timeoutAttempts](ConfigureKafkaFailureStage stage) {
 				if (stage == ConfigureKafkaFailureStage::Enqueue) {
-					++timeoutAttempts;
-					if (timeoutAttempts == 1) {
+					if (timeoutAttempts.fetch_add(1, std::memory_order_acq_rel) == 0) {
 						throw std::runtime_error("Simulated timeout enqueue failure");
 					}
 				}
@@ -2597,7 +2720,8 @@ namespace {
 			StorageService()->RemoveTimedOutCommands();
 			SetConfigureKafkaFailureHookForTest(nullptr);
 			Check(CommandRecord(t1.UUID).Status == "timedout" &&
-					  CommandRecord(t2.UUID).Status == "timedout" && timeoutAttempts == 2,
+					  CommandRecord(t2.UUID).Status == "timedout" &&
+					  timeoutAttempts.load(std::memory_order_acquire) == 2,
 				  "timeout batch must commit both commands and attempt Kafka for the 2nd after 1st fails");
 		}
 	}

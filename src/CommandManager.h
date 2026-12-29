@@ -203,6 +203,12 @@ namespace OpenWifi {
 			OnBeforeConfigureKafkaForTest_ = std::move(Hook);
 			UpdateHasTestHooksLocked();
 		}
+		void SetConfigureKafkaCompleteHookForTest(
+			std::function<void(const std::string &)> Hook) {
+			std::lock_guard Lock(TestHookMutex_);
+			OnAfterConfigureKafkaForTest_ = std::move(Hook);
+			UpdateHasTestHooksLocked();
+		}
 		void SetReserveHookForTest(std::function<void(const std::string &)> Hook) {
 			std::lock_guard Lock(TestHookMutex_);
 			OnBeforeReserveForTest_ = std::move(Hook);
@@ -268,11 +274,13 @@ namespace OpenWifi {
 		std::atomic_bool HasTestHooks_{false};
 		std::function<void()> OnBeforeConfigureResolveForTest_;
 		std::function<void()> OnBeforeConfigureKafkaForTest_;
+		std::function<void(const std::string &)> OnAfterConfigureKafkaForTest_;
 		std::function<void(const std::string &)> OnBeforeReserveForTest_;
 
 		void UpdateHasTestHooksLocked() {
 			HasTestHooks_.store(static_cast<bool>(OnBeforeConfigureResolveForTest_) ||
 									static_cast<bool>(OnBeforeConfigureKafkaForTest_) ||
+									static_cast<bool>(OnAfterConfigureKafkaForTest_) ||
 									static_cast<bool>(OnBeforeReserveForTest_),
 								std::memory_order_release);
 		}
