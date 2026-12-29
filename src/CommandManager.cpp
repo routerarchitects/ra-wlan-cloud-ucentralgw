@@ -404,6 +404,9 @@ namespace OpenWifi {
 	CommandManager::CommandReservation CommandManager::ReserveCommand(
 		const std::string &SerialNumber, const std::string &UUID, APCommands::Commands Command,
 		std::string &BusyUUID, APCommands::Commands &BusyCommand) {
+		if (OnBeforeReserveForTest_) {
+			OnBeforeReserveForTest_(SerialNumber);
+		}
 		auto Serial = Utils::SerialNumberToInt(SerialNumber);
 		std::lock_guard Lock(LocalMutex_);
 		if (auto Existing = CommandReservations_.find(Serial); Existing != CommandReservations_.end()) {

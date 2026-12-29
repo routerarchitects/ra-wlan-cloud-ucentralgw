@@ -32,6 +32,7 @@
 #include "CommandManager.h"
 #include "ConfigurationCache.h"
 #include "Daemon.h"
+#include "GWKafkaEvents.h"
 #include "RESTAPI/RESTAPI_command.h"
 #include "RESTAPI/RESTAPI_commands.h"
 #include "RESTAPI/RESTAPI_device_commandHandler.h"
@@ -2087,8 +2088,7 @@ namespace {
 		Check(upgAfter.Status == "executed" && upgAfter.Completed == 0,
 			  "queued upgrade receiving top-level JSON-RPC error must not be marked completed");
 
-		// 12. F14: Lock held through ResolveConfigureAcknowledgement prevents B from racing A;
-		//     then B rejects and Devices stays at A's UUID. Also verify upgrade waits for A.
+		// 12a. F14/F23: Configure A then competing configure B (deterministic reserve checkpoint).
 		{
 			std::string f14Serial = "020000000202";
 			CreateDevice(f14Serial);
@@ -2101,60 +2101,133 @@ namespace {
 			Poco::JSON::Object paramsA;
 			Check(StorageService()->QueueConfigureCommand(cmdA, R"({"uuid":1})", paramsA),
 				  "could not queue configure A");
-			RunScheduler(); // Dispatches A and releases scheduler's CommandReservation
+			const auto configA = DeviceRecord(f14Serial).pendingConfiguration;
+			RunScheduler();
 			const auto frameA = f14Conn->WaitForFrame(0);
 			const auto uuidA =
 				frameA.payload->getObject("params")->getValue<std::uint64_t>("uuid");
 
 			Poco::Event reachedResolve;
 			Poco::Event releaseResolve;
+			Poco::Event reachedReserveB;
+			struct HookGuard {
+				Poco::Event &Release;
+				~HookGuard() {
+					Release.set();
+					CommandManager()->SetConfigureResolveHookForTest(nullptr);
+					CommandManager()->SetReserveHookForTest(nullptr);
+				}
+			} guard{releaseResolve};
+
 			CommandManager()->SetConfigureResolveHookForTest([&] {
 				reachedResolve.set();
-				Check(releaseResolve.tryWait(5000), "F14 resolve hook timed out");
+				Check(releaseResolve.tryWait(5000), "F14/F23 resolve hook timed out");
+			});
+			CommandManager()->SetReserveHookForTest([&](const std::string &s) {
+				if (s == f14Serial) {
+					reachedReserveB.set();
+				}
 			});
 
 			f14Conn->Respond(frameA, ConfigureReply(frameA, 0, "Applied A"));
 			Check(reachedResolve.tryWait(5000), "configure A did not reach resolve hook");
 			Check(CommandRecord(cmdA.UUID).Status == "completed" &&
 					  DeviceRecord(f14Serial).pendingUUID == uuidA,
-				  "A must commit CommandList before resolving Devices while holding lock");
+				  "A must commit CommandList before resolving Devices");
 
 			HttpResponse respB{};
 			Worker postB([&] {
 				respB = Post(f14Serial, "configure", ConfigureOptions + When(0));
 			});
-			HttpResponse respUpg{};
-			Worker postUpg([&] { respUpg = Upgrade(f14Serial, OnlineOnly); });
-			Poco::Thread::sleep(100);
-			// Neither B nor upgrade may have staged/sent while A holds LocalMutex_.
+			Check(reachedReserveB.tryWait(5000), "configure B did not reach ReserveCommand");
 			Check(f14Conn->FrameCount() == 1 && DeviceRecord(f14Serial).pendingUUID == uuidA,
-				  "concurrent B/upgrade must block while A is finalizing");
+				  "configure B must not stage or send while A holds LocalMutex_");
 
+			CommandManager()->SetReserveHookForTest(nullptr);
 			releaseResolve.set();
-			CommandManager()->SetConfigureResolveHookForTest(nullptr);
 
-			// Both postB and postUpg now proceed; reply to whichever frames arrive.
-			const auto frame1 = f14Conn->WaitForFrame(1);
-			const auto method1 = frame1.payload->getValue<std::string>("method");
-			if (method1 == "configure") {
-				f14Conn->Respond(frame1, ConfigureReply(frame1, 2, "Rejected B"));
-				postB.Finish();
-				// If upgrade raced after B or got busy (1145), handle frame 2 if sent
-				if (f14Conn->FrameCount() > 2) {
-					f14Conn->Respond(f14Conn->WaitForFrame(2));
+			const auto frameB = f14Conn->WaitForFrame(1);
+			Check(frameB.payload->getValue<std::string>("method") == "configure",
+				  "expected configure frame for B");
+			const auto uuidB =
+				frameB.payload->getObject("params")->getValue<std::uint64_t>("uuid");
+			Check(uuidB != uuidA && DeviceRecord(f14Serial).UUID == uuidA &&
+					  DeviceRecord(f14Serial).Configuration == configA,
+				  "A must be current with distinct B UUID before replying to B");
+
+			f14Conn->Respond(frameB, ConfigureReply(frameB, 2, "Rejected B"));
+			postB.Finish();
+			Check(respB.status == OK && respB.body->getValue<std::string>("status") == "completed" &&
+					  respB.body->getValue<std::uint64_t>("errorCode") == 2,
+				  "rejected B must return non-strict 200 completed with errorCode=2");
+			const auto recB = CommandRecord(respB.body->getValue<std::string>("UUID"));
+			const auto finalDev = DeviceRecord(f14Serial);
+			Check(recB.Status == "completed" && recB.ErrorCode == 2 &&
+					  finalDev.UUID == uuidA && finalDev.Configuration == configA &&
+					  finalDev.pendingUUID == 0 && finalDev.pendingConfiguration.empty() &&
+					  finalDev.pendingConfigurationCmd.empty(),
+				  "A must stay current and B pending fields must clear after B rejects");
+		}
+
+		// 12b. F14/F23: Configure A then competing online-only upgrade (deterministic).
+		{
+			std::string f14UpgSerial = "020000000207";
+			CreateDevice(f14UpgSerial);
+			auto f14UpgConn = gateway.Connect(f14UpgSerial, Send::Manual, "");
+			GWObjects::CommandDetails cmdA;
+			cmdA.UUID = MicroServiceCreateUUID();
+			cmdA.SerialNumber = f14UpgSerial;
+			cmdA.Command = uCentralProtocol::CONFIGURE;
+			cmdA.SubmittedBy = "test";
+			Poco::JSON::Object paramsA;
+			Check(StorageService()->QueueConfigureCommand(cmdA, R"({"uuid":1})", paramsA),
+				  "could not queue configure A for upgrade test");
+			RunScheduler();
+			const auto frameA = f14UpgConn->WaitForFrame(0);
+			const auto uuidA =
+				frameA.payload->getObject("params")->getValue<std::uint64_t>("uuid");
+
+			Poco::Event reachedResolve;
+			Poco::Event releaseResolve;
+			Poco::Event reachedReserveUpg;
+			struct HookGuard {
+				Poco::Event &Release;
+				~HookGuard() {
+					Release.set();
+					CommandManager()->SetConfigureResolveHookForTest(nullptr);
+					CommandManager()->SetReserveHookForTest(nullptr);
 				}
-				postUpg.Finish();
-			} else {
-				f14Conn->Respond(frame1);
-				postUpg.Finish();
-				if (f14Conn->FrameCount() > 2) {
-					const auto frame2 = f14Conn->WaitForFrame(2);
-					f14Conn->Respond(frame2, ConfigureReply(frame2, 2, "Rejected B"));
+			} guard{releaseResolve};
+
+			CommandManager()->SetConfigureResolveHookForTest([&] {
+				reachedResolve.set();
+				Check(releaseResolve.tryWait(5000), "F14/F23 upgrade resolve hook timed out");
+			});
+			CommandManager()->SetReserveHookForTest([&](const std::string &s) {
+				if (s == f14UpgSerial) {
+					reachedReserveUpg.set();
 				}
-				postB.Finish();
-			}
-			Check(DeviceRecord(f14Serial).UUID == uuidA && DeviceRecord(f14Serial).pendingUUID == 0,
-				  "Devices.UUID must remain at A's UUID after B rejects");
+			});
+
+			f14UpgConn->Respond(frameA, ConfigureReply(frameA, 0, "Applied A"));
+			Check(reachedResolve.tryWait(5000), "configure A did not reach resolve hook");
+
+			HttpResponse respUpg{};
+			Worker postUpg([&] { respUpg = Upgrade(f14UpgSerial, OnlineOnly); });
+			Check(reachedReserveUpg.tryWait(5000), "upgrade did not reach ReserveCommand");
+			Check(f14UpgConn->FrameCount() == 1,
+				  "upgrade frame must not be sent while A holds LocalMutex_");
+
+			CommandManager()->SetReserveHookForTest(nullptr);
+			releaseResolve.set();
+
+			const auto upgFrame = f14UpgConn->WaitForFrame(1);
+			f14UpgConn->Respond(upgFrame);
+			postUpg.Finish();
+			ExpectUpgradeResult(respUpg, upgFrame, "completed");
+			Check(DeviceRecord(f14UpgSerial).UUID == uuidA &&
+					  DeviceRecord(f14UpgSerial).pendingUUID == 0,
+				  "A must remain current after subsequent online-only upgrade succeeds");
 		}
 
 		// 13. F14: Kafka publication runs AFTER unlocking LocalMutex_ (another device can reserve).
@@ -2228,6 +2301,105 @@ namespace {
 					  DeviceRecord(f17Serial).UUID == beforeE2 &&
 					  DeviceRecord(f17Serial).pendingUUID == 0,
 				  "error==2 with boundary UTF-8 must truncate cleanly without promoting Devices");
+		}
+
+		// 15. F22: Kafka exceptions in Serialize and Enqueue stages are contained without crashing,
+		//     committed outcomes & waiter notifications remain intact, and timeout batches continue.
+		{
+			std::string f22Serial = "020000000206";
+			CreateDevice(f22Serial);
+			auto f22Conn = gateway.Connect(f22Serial, Send::Manual, "");
+			auto runF22 = [&](ConfigureKafkaFailureStage failStage) {
+				SetConfigureKafkaFailureHookForTest([failStage](ConfigureKafkaFailureStage stage) {
+					if (stage == failStage) {
+						throw Poco::RuntimeException("Simulated Kafka failure");
+					}
+				});
+				const auto idx = f22Conn->FrameCount();
+				HttpResponse resp{};
+				Worker post([&] {
+					resp = Post(f22Serial, "configure", ConfigureOptions + When(0));
+				});
+				const auto frame = f22Conn->WaitForFrame(idx);
+				const auto uuid =
+					frame.payload->getObject("params")->getValue<std::uint64_t>("uuid");
+				f22Conn->Respond(frame, ConfigureReply(frame, 0, "Applied"));
+				post.Finish();
+				SetConfigureKafkaFailureHookForTest(nullptr);
+				return std::pair{resp, uuid};
+			};
+
+			const auto [serResp, serUUID] = runF22(ConfigureKafkaFailureStage::Serialize);
+			Check(serResp.status == OK && serResp.body->getValue<std::string>("status") == "completed" &&
+					  DeviceRecord(f22Serial).UUID == serUUID &&
+					  DeviceRecord(f22Serial).pendingUUID == 0,
+				  "Kafka serialize exception must not crash or lose committed state");
+
+			const auto [enqResp, enqUUID] = runF22(ConfigureKafkaFailureStage::Enqueue);
+			Check(enqResp.status == OK && enqResp.body->getValue<std::string>("status") == "completed" &&
+					  DeviceRecord(f22Serial).UUID == enqUUID &&
+					  DeviceRecord(f22Serial).pendingUUID == 0,
+				  "Kafka enqueue exception must not crash or lose committed state");
+
+			// Subsequent normal command succeeds after contained Kafka failures.
+			const auto nextIdx = f22Conn->FrameCount();
+			HttpResponse nextResp{};
+			Worker nextPost([&] {
+				nextResp = Post(f22Serial, "configure", ConfigureOptions + When(0));
+			});
+			const auto nextFrame = f22Conn->WaitForFrame(nextIdx);
+			const auto nextUUID =
+				nextFrame.payload->getObject("params")->getValue<std::uint64_t>("uuid");
+			f22Conn->Respond(nextFrame, ConfigureReply(nextFrame, 0, "Applied"));
+			nextPost.Finish();
+			Check(nextResp.status == OK && DeviceRecord(f22Serial).UUID == nextUUID,
+				  "next command must succeed after contained Kafka failure");
+
+			// Suppression check: emit_non_success=false skips Serialize/Enqueue cleanly.
+			auto &cfg = Poco::Util::Application::instance().config();
+			cfg.setBool("configure.kafka.emit_non_success", false);
+			bool reachedSerializeOrEnqueue = false;
+			SetConfigureKafkaFailureHookForTest([&](ConfigureKafkaFailureStage stage) {
+				if (stage == ConfigureKafkaFailureStage::Serialize ||
+					stage == ConfigureKafkaFailureStage::Enqueue) {
+					reachedSerializeOrEnqueue = true;
+				}
+			});
+			EmitConfigureTimeoutKafkaEvent(f22Serial, Utils::Now(), "suppressed-cmd", 12345);
+			SetConfigureKafkaFailureHookForTest(nullptr);
+			cfg.remove("configure.kafka.emit_non_success");
+			Check(!reachedSerializeOrEnqueue,
+				  "emit_non_success=false must suppress non-success Kafka serialization/enqueue");
+
+			// Timeout batch continuation: failure on 1st item must not stop 2nd item.
+			int timeoutAttempts = 0;
+			SetConfigureKafkaFailureHookForTest([&](ConfigureKafkaFailureStage stage) {
+				if (stage == ConfigureKafkaFailureStage::Enqueue) {
+					++timeoutAttempts;
+					if (timeoutAttempts == 1) {
+						throw std::runtime_error("Simulated timeout enqueue failure");
+					}
+				}
+			});
+			GWObjects::CommandDetails t1, t2;
+			t1.UUID = MicroServiceCreateUUID();
+			t2.UUID = MicroServiceCreateUUID();
+			t1.SerialNumber = t2.SerialNumber = f22Serial;
+			t1.Command = t2.Command = uCentralProtocol::CONFIGURE;
+			t1.SubmittedBy = t2.SubmittedBy = "test";
+			t1.Submitted = t2.Submitted = Utils::Now() - CommandManager()->CommandTimeout() - 10;
+			t1.Executed = t2.Executed = t1.Submitted;
+			t1.Details = t2.Details = R"({"serial":")" + f22Serial + R"(","uuid":999,"when":0,"config":{"uuid":999}})";
+			Check(StorageService()->AddCommand(f22Serial, t1,
+											   Storage::CommandExecutionType::COMMAND_EXECUTED, true) &&
+					  StorageService()->AddCommand(
+						  f22Serial, t2, Storage::CommandExecutionType::COMMAND_EXECUTED, true),
+				  "could not seed timedout configure commands");
+			StorageService()->RemoveTimedOutCommands();
+			SetConfigureKafkaFailureHookForTest(nullptr);
+			Check(CommandRecord(t1.UUID).Status == "timedout" &&
+					  CommandRecord(t2.UUID).Status == "timedout" && timeoutAttempts == 2,
+				  "timeout batch must commit both commands and attempt Kafka for the 2nd after 1st fails");
 		}
 	}
 

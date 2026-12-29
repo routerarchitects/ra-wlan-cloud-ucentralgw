@@ -198,6 +198,9 @@ namespace OpenWifi {
 		void SetConfigureKafkaHookForTest(std::function<void()> Hook) {
 			OnBeforeConfigureKafkaForTest_ = std::move(Hook);
 		}
+		void SetReserveHookForTest(std::function<void(const std::string &)> Hook) {
+			OnBeforeReserveForTest_ = std::move(Hook);
+		}
 	  private:
 		struct ReservedCommand {
 			std::string UUID;
@@ -252,6 +255,7 @@ namespace OpenWifi {
 
 		std::function<void()> OnBeforeConfigureResolveForTest_;
 		std::function<void()> OnBeforeConfigureKafkaForTest_;
+		std::function<void(const std::string &)> OnBeforeReserveForTest_;
 
 		bool CompleteScriptCommand(CommandInfo &Command, const Poco::JSON::Object::Ptr &Payload,
 								   std::chrono::duration<double, std::milli> rpc_execution_time);

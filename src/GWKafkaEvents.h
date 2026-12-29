@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -80,6 +81,7 @@ namespace OpenWifi {
 
 		void PopulatePayload(std::uint64_t maxPayloadSize);
 		[[nodiscard]] bool ShouldEmit() const;
+		[[nodiscard]] bool Publish() noexcept;
 		[[nodiscard]] const Poco::JSON::Object::Ptr &Payload() const { return payload_; }
 
 		~DeviceConfigurationChangeKafkaEvent();
@@ -87,7 +89,11 @@ namespace OpenWifi {
 	private:
 		Poco::JSON::Object::Ptr config_;
 		ConfigurationChangeKafkaDetails details_;
+		bool published_ = false;
 	};
+
+	enum class ConfigureKafkaFailureStage { Prepare, Serialize, Enqueue };
+	void SetConfigureKafkaFailureHookForTest(std::function<void(ConfigureKafkaFailureStage)> Hook);
 
 	void EmitConfigureOutcomeKafkaEvent(const std::string &serialNumber, std::uint64_t timestamp,
 										const std::string &commandUUID,

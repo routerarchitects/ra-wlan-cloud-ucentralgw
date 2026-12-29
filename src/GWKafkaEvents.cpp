@@ -4,9 +4,30 @@
 
 #include "GWKafkaEvents.h"
 
+#include "fmt/format.h"
 #include "framework/MicroServiceFuncs.h"
 
 namespace OpenWifi {
+
+	namespace {
+		std::function<void(ConfigureKafkaFailureStage)> GConfigureKafkaFailureHookForTest;
+
+		void LogConfigureKafkaFailure(const std::string &Serial, const std::string &CommandUUID,
+									  const char *Stage, const std::string &Reason) {
+			try {
+				poco_warning(
+					KafkaManager()->Logger(),
+					fmt::format("CONFIG-KAFKA({}): Failed during {} stage for commandUUID={}: {}",
+								Serial, Stage, CommandUUID, Reason));
+			} catch (...) {
+			}
+		}
+	} // namespace
+
+	void SetConfigureKafkaFailureHookForTest(
+		std::function<void(ConfigureKafkaFailureStage)> Hook) {
+		GConfigureKafkaFailureHookForTest = std::move(Hook);
+	}
 
 	void GWKafkaEvents::Send() {
 		if (KafkaManager()->Enabled()) {
@@ -60,12 +81,47 @@ namespace OpenWifi {
 		return true;
 	}
 
-	DeviceConfigurationChangeKafkaEvent::~DeviceConfigurationChangeKafkaEvent() {
-		if (!ShouldEmit()) {
-			return;
+	bool DeviceConfigurationChangeKafkaEvent::Publish() noexcept {
+		if (published_) {
+			return true;
 		}
-		PopulatePayload(KafkaManager()->KafkaManagerMaximumPayloadSize());
-		Send();
+		published_ = true;
+
+		const std::string SerialStr = Utils::IntToSerialNumber(serialNumber_);
+		const char *Stage = "prepare";
+		try {
+			if (GConfigureKafkaFailureHookForTest) {
+				GConfigureKafkaFailureHookForTest(ConfigureKafkaFailureStage::Prepare);
+			}
+			if (!ShouldEmit()) {
+				return true;
+			}
+			Stage = "serialize";
+			if (GConfigureKafkaFailureHookForTest) {
+				GConfigureKafkaFailureHookForTest(ConfigureKafkaFailureStage::Serialize);
+			}
+			PopulatePayload(KafkaManager()->KafkaManagerMaximumPayloadSize());
+
+			Stage = "enqueue";
+			if (GConfigureKafkaFailureHookForTest) {
+				GConfigureKafkaFailureHookForTest(ConfigureKafkaFailureStage::Enqueue);
+			}
+			Send();
+			return true;
+		} catch (const Poco::Exception &E) {
+			LogConfigureKafkaFailure(SerialStr, details_.CommandUUID, Stage, E.displayText());
+		} catch (const std::exception &E) {
+			LogConfigureKafkaFailure(SerialStr, details_.CommandUUID, Stage, E.what());
+		} catch (...) {
+			LogConfigureKafkaFailure(SerialStr, details_.CommandUUID, Stage, "unknown exception");
+		}
+		return false;
+	}
+
+	DeviceConfigurationChangeKafkaEvent::~DeviceConfigurationChangeKafkaEvent() {
+		if (!published_) {
+			(void)Publish();
+		}
 	}
 
 	void EmitConfigureOutcomeKafkaEvent(const std::string &serialNumber, std::uint64_t timestamp,
@@ -73,32 +129,51 @@ namespace OpenWifi {
 										std::uint64_t configurationUUID,
 										const ConfigureOutcomeDecision &decision,
 										const Poco::JSON::Object::Ptr &config) {
-		ConfigurationChangeKafkaDetails Details;
-		Details.CommandUUID = commandUUID;
-		Details.ConfigurationUUID = configurationUUID;
-		Details.EventId = MicroServiceCreateUUID();
-		Details.Status = decision.CanonicalSuccess ? "success" : "failed";
-		Details.ErrorCode = decision.KafkaErrorCode;
-		if (!decision.CanonicalSuccess || (decision.KafkaErrorCode.has_value() && *decision.KafkaErrorCode != 0)) {
-			Details.ErrorText = decision.SanitizedErrorText;
+		try {
+			ConfigurationChangeKafkaDetails Details;
+			Details.CommandUUID = commandUUID;
+			Details.ConfigurationUUID = configurationUUID;
+			Details.EventId = MicroServiceCreateUUID();
+			Details.Status = decision.CanonicalSuccess ? "success" : "failed";
+			Details.ErrorCode = decision.KafkaErrorCode;
+			if (!decision.CanonicalSuccess ||
+				(decision.KafkaErrorCode.has_value() && *decision.KafkaErrorCode != 0)) {
+				Details.ErrorText = decision.SanitizedErrorText;
+			}
+			DeviceConfigurationChangeKafkaEvent KEvent(
+				Utils::SerialNumberToInt(serialNumber), timestamp,
+				decision.CanonicalSuccess ? config : nullptr, std::move(Details));
+			(void)KEvent.Publish();
+		} catch (const Poco::Exception &E) {
+			LogConfigureKafkaFailure(serialNumber, commandUUID, "prepare", E.displayText());
+		} catch (const std::exception &E) {
+			LogConfigureKafkaFailure(serialNumber, commandUUID, "prepare", E.what());
+		} catch (...) {
+			LogConfigureKafkaFailure(serialNumber, commandUUID, "prepare", "unknown exception");
 		}
-		DeviceConfigurationChangeKafkaEvent KEvent(
-			Utils::SerialNumberToInt(serialNumber), timestamp,
-			decision.CanonicalSuccess ? config : nullptr, std::move(Details));
 	}
 
 	void EmitConfigureTimeoutKafkaEvent(const std::string &serialNumber, std::uint64_t timestamp,
 										const std::string &commandUUID,
 										std::uint64_t configurationUUID) {
-		ConfigurationChangeKafkaDetails Details;
-		Details.CommandUUID = commandUUID;
-		Details.ConfigurationUUID = configurationUUID;
-		Details.EventId = MicroServiceCreateUUID();
-		Details.Status = "timedout";
-		Details.ErrorCode = -1;
-		Details.ErrorText = "Command timed out";
-		DeviceConfigurationChangeKafkaEvent KEvent(
-			Utils::SerialNumberToInt(serialNumber), timestamp, nullptr, std::move(Details));
+		try {
+			ConfigurationChangeKafkaDetails Details;
+			Details.CommandUUID = commandUUID;
+			Details.ConfigurationUUID = configurationUUID;
+			Details.EventId = MicroServiceCreateUUID();
+			Details.Status = "timedout";
+			Details.ErrorCode = -1;
+			Details.ErrorText = "Command timed out";
+			DeviceConfigurationChangeKafkaEvent KEvent(
+				Utils::SerialNumberToInt(serialNumber), timestamp, nullptr, std::move(Details));
+			(void)KEvent.Publish();
+		} catch (const Poco::Exception &E) {
+			LogConfigureKafkaFailure(serialNumber, commandUUID, "prepare", E.displayText());
+		} catch (const std::exception &E) {
+			LogConfigureKafkaFailure(serialNumber, commandUUID, "prepare", E.what());
+		} catch (...) {
+			LogConfigureKafkaFailure(serialNumber, commandUUID, "prepare", "unknown exception");
+		}
 	}
 
 } // namespace OpenWifi
