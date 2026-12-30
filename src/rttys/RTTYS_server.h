@@ -10,6 +10,12 @@
 #pragma once
 
 #include <shared_mutex>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -160,7 +166,9 @@ namespace OpenWifi {
 
 		inline auto UIAssets() { return RTTY_UIAssets_; }
 
-		bool CreateEndPoint(const std::string &Id, const std::string &Token,
+		enum class EndPointResult { Created, Busy, SessionLimit };
+
+		EndPointResult CreateEndPoint(const std::string &Id, const std::string &Token,
 							const std::string &UserName, const std::string &SerialNumber,
 							bool mTLS);
 
@@ -176,6 +184,37 @@ namespace OpenWifi {
 
 	  private:
 		void onTimer(Poco::Timer &timer);
+
+		// Handshake workers own accepted device sockets until TLS completes.
+		struct PendingHandshake {
+			Poco::Net::StreamSocket socket;
+			std::chrono::steady_clock::time_point deadline;
+			Poco::Timespan originalSendTimeout;
+		};
+		static constexpr std::size_t HandshakeWorkerCount = 4;
+		static constexpr std::size_t MaxPendingHandshakes = 32;
+		static constexpr auto HandshakeTimeout = std::chrono::seconds(5);
+		std::mutex HandshakeMutex_;
+		std::condition_variable HandshakeReady_;
+		std::deque<PendingHandshake> HandshakeQueue_;
+		struct CompletedHandshake {
+			Poco::Net::StreamSocket socket;
+			std::unique_ptr<Poco::Crypto::X509Certificate> cert;
+			bool valid;
+			std::string cid;
+			std::string cn;
+		};
+		std::deque<CompletedHandshake> CompletedHandshakes_;
+		Poco::Net::Socket HandshakeSignalReader_;
+		Poco::Net::Socket HandshakeSignalWriter_;
+		void CloseHandshakeSignal();
+		void onHandshakeReady(const Poco::AutoPtr<Poco::Net::ReadableNotification> &pNf);
+		std::vector<std::thread> HandshakeWorkers_;
+		std::atomic_bool HandshakeStopping_{true};
+		void StartHandshakeWorkers();
+		void StopHandshakeWorkers();
+		void HandshakeWorker();
+		void CompleteDeviceHandshake(PendingHandshake &pending);
 
 		void onDeviceAccept(const Poco::AutoPtr<Poco::Net::ReadableNotification> &pNf);
 
@@ -246,7 +285,7 @@ namespace OpenWifi {
 		bool SendToClient(Poco::Net::WebSocket &WebSocket, const u_char *Buf, int len);
 		bool SendToClient(Poco::Net::WebSocket &WebSocket, const std::string &s);
 
-		std::mutex					ServerMutex_;
+		std::timed_mutex				ServerMutex_;
 		Poco::Net::SocketReactor 	Reactor_;
 		Poco::Thread 				ReactorThread_;
 		std::string 				RTTY_UIAssets_;

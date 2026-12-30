@@ -1457,10 +1457,16 @@ namespace OpenWifi {
 					bool mTLS = GetAPServer()->DeviceRequiresSecureRTTY(SN);
 					auto Hash =  Utils::ComputeHash(UserInfo_.webtoken.refresh_token_, Utils::Now());
 					Rtty.Token = Hash.substr(0, RTTY_DEVICE_TOKEN_LENGTH);
-					if (!RTTYS_server()->CreateEndPoint(Rtty.ConnectionId, Rtty.Token, Requester(),
-														SerialNumber_, mTLS)) {
-						return BadRequest(RESTAPI::Errors::MaximumRTTYSessionsReached);
+					const auto result = RTTYS_server()->CreateEndPoint(
+						Rtty.ConnectionId, Rtty.Token, Requester(), SerialNumber_, mTLS);
+					if (result == RTTYS_server::EndPointResult::Busy) {
+						Poco::JSON::Object busy;
+						busy.set("ErrorCode", 503);
+						busy.set("ErrorDescription", "RTTY too busy");
+						return ReturnObject(busy, Poco::Net::HTTPResponse::HTTP_SERVICE_UNAVAILABLE);
 					}
+					if (result == RTTYS_server::EndPointResult::SessionLimit)
+						return BadRequest(RESTAPI::Errors::MaximumRTTYSessionsReached);
 				}
 
 				Poco::JSON::Object ReturnedObject;
