@@ -9,13 +9,10 @@
 
 #pragma once
 
-#include <shared_mutex>
-#include <atomic>
 #include <chrono>
-#include <condition_variable>
-#include <deque>
+#include <map>
 #include <mutex>
-#include <thread>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 
@@ -185,36 +182,27 @@ namespace OpenWifi {
 	  private:
 		void onTimer(Poco::Timer &timer);
 
-		// Handshake workers own accepted device sockets until TLS completes.
-		struct PendingHandshake {
-			Poco::Net::StreamSocket socket;
-			std::chrono::steady_clock::time_point deadline;
-			Poco::Timespan originalSendTimeout;
-		};
-		static constexpr std::size_t HandshakeWorkerCount = 4;
-		static constexpr std::size_t MaxPendingHandshakes = 32;
-		static constexpr auto HandshakeTimeout = std::chrono::seconds(5);
-		std::mutex HandshakeMutex_;
-		std::condition_variable HandshakeReady_;
-		std::deque<PendingHandshake> HandshakeQueue_;
-		struct CompletedHandshake {
-			Poco::Net::StreamSocket socket;
+		// Reactor-owned until the reactor has joined. Socket identity survives fd reuse.
+		using Clock = std::chrono::steady_clock;
+		struct PendingTLS {
+			Clock::time_point deadline;
+			int interest = 0;
+			unsigned attempts = 0;
+			bool ready = false;
+			bool valid = false;
 			std::unique_ptr<Poco::Crypto::X509Certificate> cert;
-			bool valid;
-			std::string cid;
-			std::string cn;
+			std::string cid, cn;
 		};
-		std::deque<CompletedHandshake> CompletedHandshakes_;
-		Poco::Net::Socket HandshakeSignalReader_;
-		Poco::Net::Socket HandshakeSignalWriter_;
-		void CloseHandshakeSignal();
-		void onHandshakeReady(const Poco::AutoPtr<Poco::Net::ReadableNotification> &pNf);
-		std::vector<std::thread> HandshakeWorkers_;
-		std::atomic_bool HandshakeStopping_{true};
-		void StartHandshakeWorkers();
-		void StopHandshakeWorkers();
-		void HandshakeWorker();
-		void CompleteDeviceHandshake(PendingHandshake &pending);
+		static constexpr std::size_t MaxPendingTLS = 32;
+		std::map<Poco::Net::StreamSocket, PendingTLS> Pending_;
+		Poco::Net::Socket HandshakeTimer_;
+		void SetHandshakeTimer(bool enabled);
+		void onHandshakeTick(const Poco::AutoPtr<Poco::Net::ReadableNotification> &);
+		void onHandshakeRead(const Poco::AutoPtr<Poco::Net::ReadableNotification> &);
+		void onHandshakeWrite(const Poco::AutoPtr<Poco::Net::WritableNotification> &);
+		void onHandshakeError(const Poco::AutoPtr<Poco::Net::ErrorNotification> &);
+		void AdvanceHandshake(Poco::Net::StreamSocket socket);
+		void ForgetHandshake(Poco::Net::StreamSocket socket);
 
 		void onDeviceAccept(const Poco::AutoPtr<Poco::Net::ReadableNotification> &pNf);
 
@@ -285,7 +273,7 @@ namespace OpenWifi {
 		bool SendToClient(Poco::Net::WebSocket &WebSocket, const u_char *Buf, int len);
 		bool SendToClient(Poco::Net::WebSocket &WebSocket, const std::string &s);
 
-		std::timed_mutex				ServerMutex_;
+		std::timed_mutex			ServerMutex_;
 		Poco::Net::SocketReactor 	Reactor_;
 		Poco::Thread 				ReactorThread_;
 		std::string 				RTTY_UIAssets_;

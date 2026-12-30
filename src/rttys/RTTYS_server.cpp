@@ -18,6 +18,8 @@
 #include "Poco/Net/SecureStreamSocketImpl.h"
 #include "Poco/Net/SecureStreamSocket.h"
 #include "Poco/Exception.h"
+#include <sys/timerfd.h>
+#include <unistd.h>
 #include "Poco/Net/X509Certificate.h"
 #include "nlohmann/json.hpp"
 
@@ -28,8 +30,6 @@
 #include "Poco/Net/SocketAcceptor.h"
 #include "Poco/Net/SocketAcceptor.h"
 #include <algorithm>
-#include <cerrno>
-#include <sys/socket.h>
 
 /*
 
@@ -128,6 +128,13 @@ namespace OpenWifi {
 					*SecureServerDeviceSocket_,
 					Poco::NObserver<RTTYS_server, Poco::Net::ReadableNotification>(
 						*this, &RTTYS_server::onDeviceAccept));
+				SecureServerDeviceSocket_->setBlocking(false);
+				int fd = ::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+				if (fd < 0) throw Poco::IOException("Cannot create RTTY handshake timer");
+				HandshakeTimer_.impl()->useFileDescriptor(fd);
+				Reactor_.addEventHandler(HandshakeTimer_,
+					Poco::NObserver<RTTYS_server, Poco::Net::ReadableNotification>(
+						*this, &RTTYS_server::onHandshakeTick));
 				ClientCasCerts_.clear();
 				if (!ClientCasFileName.empty()&&(!IsCertOk() && !IssuerFileName.empty())) {
 					ClientCasCerts_ = Poco::Net::X509Certificate::readPEM(ClientCasFileName);
@@ -139,6 +146,9 @@ namespace OpenWifi {
 					poco_warning(Logger(), fmt::format("Unable to load client CA ({}) or issuer ({})", ClientCasFileName, IssuerFileName));
 				}
 			}
+
+			ReactorThread_.start(Reactor_);
+			Utils::SetThreadName(ReactorThread_, "rt:devreactor");
 
 			auto WebServerHttpParams = new Poco::Net::HTTPServerParams;
 			WebServerHttpParams->setMaxThreads(50);
@@ -186,24 +196,7 @@ namespace OpenWifi {
 					new RTTYS_Client_RequestHandlerFactory(Logger()), ClientSocket,
 					WebServerHttpParams);
 			};
-			if (!NoSecurity_) StartHandshakeWorkers();
-			try {
-				ReactorThread_.start(Reactor_);
-			} catch (...) {
-				StopHandshakeWorkers();
-				CloseHandshakeSignal();
-				throw;
-			}
-			Utils::SetThreadName(ReactorThread_, "rt:devreactor");
-			try {
-				WebServer_->start();
-			} catch (...) {
-				StopHandshakeWorkers();
-				Reactor_.stop();
-				ReactorThread_.join();
-				CloseHandshakeSignal();
-				throw;
-			}
+			WebServer_->start();
 		}
 
 		GCCallBack_ =
@@ -222,213 +215,136 @@ namespace OpenWifi {
 		if (Internal_) {
 			WebServer_->stopAll(true);
 			WebServer_->stop();
-			StopHandshakeWorkers();
 			Reactor_.stop();
 			ReactorThread_.join();
-			CloseHandshakeSignal();
+			if (!NoSecurity_) {
+				while (!Pending_.empty()) ForgetHandshake(Pending_.begin()->first);
+				Reactor_.removeEventHandler(HandshakeTimer_,
+					Poco::NObserver<RTTYS_server, Poco::Net::ReadableNotification>(
+						*this, &RTTYS_server::onHandshakeTick));
+				HandshakeTimer_.close();
+			}
 		}
 		poco_information(Logger(),"Stopped...");
 	}
 
-	void RTTYS_server::StartHandshakeWorkers() {
-		int fds[2];
-		if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, fds) != 0)
-			throw Poco::IOException("Cannot create RTTY handshake signal socket");
-		HandshakeSignalReader_.impl()->useFileDescriptor(fds[0]);
-		HandshakeSignalWriter_.impl()->useFileDescriptor(fds[1]);
-		HandshakeStopping_ = false;
-		try {
-			Reactor_.addEventHandler(HandshakeSignalReader_,
-				Poco::NObserver<RTTYS_server, Poco::Net::ReadableNotification>(
-					*this, &RTTYS_server::onHandshakeReady));
-			for (std::size_t i = 0; i < HandshakeWorkerCount; ++i)
-				HandshakeWorkers_.emplace_back([this] { HandshakeWorker(); });
-		} catch (...) {
-			StopHandshakeWorkers();
-			CloseHandshakeSignal();
-			throw;
-		}
-	}
-
-	void RTTYS_server::StopHandshakeWorkers() {
-		std::deque<PendingHandshake> discarded;
-		std::deque<CompletedHandshake> completed;
-		{
-			std::lock_guard lock(HandshakeMutex_);
-			HandshakeStopping_ = true;
-			discarded.swap(HandshakeQueue_);
-			completed.swap(CompletedHandshakes_);
-		}
-		discarded.clear();
-		completed.clear();
-		HandshakeReady_.notify_all();
-		for (auto &worker : HandshakeWorkers_)
-			if (worker.joinable()) worker.join();
-		HandshakeWorkers_.clear();
+	// A single timer is active only while TLS or attachment is pending.
+	void RTTYS_server::SetHandshakeTimer(bool enabled) {
+		itimerspec spec{};
+		if (enabled) spec.it_value.tv_nsec = spec.it_interval.tv_nsec = 100000000; // 100 ms
+		if (::timerfd_settime(HandshakeTimer_.impl()->sockfd(), 0, &spec, nullptr) < 0)
+			throw Poco::IOException("Cannot set RTTY handshake timer");
 	}
 
 	void RTTYS_server::onDeviceAccept(const Poco::AutoPtr<Poco::Net::ReadableNotification> &pNf) {
 		try {
 			Poco::Net::SocketAddress client;
 			Poco::Net::StreamSocket socket(pNf->socket().impl()->acceptConnection(client));
-			// Preserve the existing behavior for non-TLS device sockets.
-			if (!socket.secure()) {
-				socket.close();
-				return;
-			}
-
+			if (!socket.secure()) return;
 			socket.setBlocking(false);
-			const auto originalSendTimeout = socket.getSendTimeout();
-			socket.setReceiveTimeout(Poco::Timespan(5, 0));
-			socket.setSendTimeout(Poco::Timespan(5, 0));
-			auto deadline = std::chrono::steady_clock::now() + HandshakeTimeout;
-			{
-				std::lock_guard lock(HandshakeMutex_);
-				if (HandshakeStopping_ || HandshakeQueue_.size() >= MaxPendingHandshakes) {
-					poco_warning(Logger(), "RTTY handshake queue unavailable; closing device socket.");
-					return;
+			if (Pending_.size() >= MaxPendingTLS) return;
+			auto &pending = Pending_.try_emplace(socket).first->second;
+			pending.deadline = Clock::now() + 5s;
+			if (Pending_.size() == 1) {
+				try {
+					SetHandshakeTimer(true);
+				} catch (...) {
+					Pending_.erase(socket);
+					throw;
 				}
-				HandshakeQueue_.push_back({socket, deadline, originalSendTimeout});
 			}
-			HandshakeReady_.notify_one();
+			AdvanceHandshake(socket);
 		} catch (const Poco::Exception &e) {
 			Logger().log(e);
-		} catch (const std::exception &e) {
-			LogStdException(e, "Cannot accept RTTY device.");
 		}
 	}
 
-	void RTTYS_server::HandshakeWorker() {
-		for (;;) {
-			std::unique_lock lock(HandshakeMutex_);
-			HandshakeReady_.wait(lock, [this] {
-				return HandshakeStopping_ || !HandshakeQueue_.empty();
-			});
-			if (HandshakeStopping_) return;
-			auto pending = std::move(HandshakeQueue_.front());
-			HandshakeQueue_.pop_front();
-			lock.unlock();
+	void RTTYS_server::onHandshakeRead(const Poco::AutoPtr<Poco::Net::ReadableNotification> &n) {
+		AdvanceHandshake(Poco::Net::StreamSocket(n->socket()));
+	}
 
-			try {
-				CompleteDeviceHandshake(pending);
-			} catch (const Poco::Exception &e) {
-				Logger().log(e);
-			} catch (const std::exception &e) {
-				LogStdException(e, "RTTY TLS handshake failed.");
-			}
+	void RTTYS_server::onHandshakeWrite(const Poco::AutoPtr<Poco::Net::WritableNotification> &n) {
+		AdvanceHandshake(Poco::Net::StreamSocket(n->socket()));
+	}
+
+	void RTTYS_server::onHandshakeError(const Poco::AutoPtr<Poco::Net::ErrorNotification> &n) {
+		ForgetHandshake(Poco::Net::StreamSocket(n->socket()));
+	}
+
+	void RTTYS_server::onHandshakeTick(const Poco::AutoPtr<Poco::Net::ReadableNotification> &) {
+		std::uint64_t ticks;
+		if (::read(HandshakeTimer_.impl()->sockfd(), &ticks, sizeof(ticks)) != sizeof(ticks)) return;
+		for (auto it = Pending_.begin(); it != Pending_.end();) {
+			auto current = it++;
+			if (Clock::now() >= current->second.deadline) ForgetHandshake(current->first);
+			else if (current->second.ready) AdvanceHandshake(current->first);
 		}
 	}
 
-	void RTTYS_server::CompleteDeviceHandshake(PendingHandshake &pending) {
-		auto &socket = pending.socket;
-		auto *ssl = dynamic_cast<Poco::Net::SecureStreamSocketImpl *>(socket.impl());
-		if (!ssl) return;
-		const auto cid = Utils::FormatIPv6(ssl->peerAddress().toString());
+	void RTTYS_server::ForgetHandshake(Poco::Net::StreamSocket socket) {
+		if (!Pending_.count(socket)) return;
+		Reactor_.removeEventHandler(socket, Poco::NObserver<RTTYS_server, Poco::Net::ReadableNotification>(
+			*this, &RTTYS_server::onHandshakeRead));
+		Reactor_.removeEventHandler(socket, Poco::NObserver<RTTYS_server, Poco::Net::WritableNotification>(
+			*this, &RTTYS_server::onHandshakeWrite));
+		Reactor_.removeEventHandler(socket, Poco::NObserver<RTTYS_server, Poco::Net::ErrorNotification>(
+			*this, &RTTYS_server::onHandshakeError));
+		Pending_.erase(socket);
+		if (Pending_.empty()) SetHandshakeTimer(false);
+	}
 
-		// Nonblocking TLS with a single absolute deadline, including queue time.
-		// No shared session lock or reactor callback waits for TLS I/O.
-		for (std::size_t attempt = 0; ; ++attempt) {
-			if (HandshakeStopping_ || attempt >= 256 || std::chrono::steady_clock::now() >= pending.deadline) {
-				poco_warning(Logger(), fmt::format("{}: RTTY TLS handshake timed out or stopped.", cid));
-				ssl->abort();
-				return;
-			}
-			const auto budget = std::chrono::duration_cast<std::chrono::microseconds>(
-				pending.deadline - std::chrono::steady_clock::now());
-			if (budget.count() <= 0) continue;
-			socket.setReceiveTimeout(Poco::Timespan(budget.count()));
-			socket.setSendTimeout(Poco::Timespan(budget.count()));
-			const auto result = ssl->completeHandshake();
-			if (result == 1) {
-				if (std::chrono::steady_clock::now() >= pending.deadline || HandshakeStopping_) {
-					ssl->abort();
-					return;
+	void RTTYS_server::AdvanceHandshake(Poco::Net::StreamSocket socket) {
+		using namespace Poco::Net;
+		auto it = Pending_.find(socket);
+		if (it == Pending_.end()) return;
+		auto &state = it->second;
+		try {
+			if (Clock::now() >= state.deadline) return ForgetHandshake(socket);
+			if (!state.ready) {
+				if (++state.attempts > 256) return ForgetHandshake(socket);
+				auto &ssl = dynamic_cast<SecureStreamSocketImpl &>(*socket.impl());
+				const int result = ssl.completeHandshake();
+				if (Clock::now() >= state.deadline) return ForgetHandshake(socket);
+				if (result != 1 && result != SecureStreamSocket::ERR_SSL_WANT_READ &&
+					result != SecureStreamSocket::ERR_SSL_WANT_WRITE) return ForgetHandshake(socket);
+				if (result == state.interest) return;
+
+				// Subscribe only to the direction requested by TLS.
+				Poco::NObserver<RTTYS_server, ReadableNotification> read(*this, &RTTYS_server::onHandshakeRead);
+				Poco::NObserver<RTTYS_server, WritableNotification> write(*this, &RTTYS_server::onHandshakeWrite);
+				Poco::NObserver<RTTYS_server, ErrorNotification> error(*this, &RTTYS_server::onHandshakeError);
+				if (!state.interest && result != 1) Reactor_.addEventHandler(socket, error);
+				if (state.interest == SecureStreamSocket::ERR_SSL_WANT_READ) Reactor_.removeEventHandler(socket, read);
+				if (state.interest == SecureStreamSocket::ERR_SSL_WANT_WRITE) Reactor_.removeEventHandler(socket, write);
+				state.interest = result;
+				if (result == SecureStreamSocket::ERR_SSL_WANT_READ) return Reactor_.addEventHandler(socket, read);
+				if (result == SecureStreamSocket::ERR_SSL_WANT_WRITE) return Reactor_.addEventHandler(socket, write);
+
+				Reactor_.removeEventHandler(socket, error);
+				state.deadline = Clock::now() + 5s;
+				state.cid = Utils::FormatIPv6(ssl.peerAddress().toString());
+				if (ssl.havePeerCertificate()) {
+					state.cert = std::make_unique<Poco::Crypto::X509Certificate>(ssl.peerCertificate());
+					state.cn = Poco::trim(Poco::toLower(state.cert->commonName()));
+					state.valid = ValidateCertificate(state.cid, *state.cert);
 				}
-				break;
-			}
-			int mode;
-			if (result == Poco::Net::SecureStreamSocket::ERR_SSL_WANT_READ)
-				mode = Poco::Net::Socket::SELECT_READ;
-			else if (result == Poco::Net::SecureStreamSocket::ERR_SSL_WANT_WRITE)
-				mode = Poco::Net::Socket::SELECT_WRITE;
-			else {
-				poco_warning(Logger(), fmt::format("{}: RTTY TLS handshake failed.", cid));
-				ssl->abort();
-				return;
+				state.ready = true;
 			}
 
-			const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(
-				pending.deadline - std::chrono::steady_clock::now());
-			if (remaining.count() > 0)
-				socket.poll(Poco::Timespan(std::min(remaining, std::chrono::microseconds(100000)).count()), mode);
+			// Never wait on the reactor. The timer retries even without more socket events.
+			std::unique_lock lock(ServerMutex_, std::try_to_lock);
+			if (!lock.owns_lock()) return;
+			if (Clock::now() >= state.deadline) return ForgetHandshake(socket);
+			auto completed = std::move(state);
+			ForgetHandshake(socket);
+			AddNewSocket(socket, std::move(completed.cert), completed.valid, completed.cid, completed.cn);
+		} catch (const Poco::Exception &e) {
+			Logger().log(e);
+			ForgetHandshake(socket);
+		} catch (const std::exception &e) {
+			LogStdException(e, "RTTY handshake failed");
+			ForgetHandshake(socket);
 		}
-
-		std::unique_ptr<Poco::Crypto::X509Certificate> cert;
-		std::string cn;
-		bool valid = false;
-		if (ssl->havePeerCertificate()) {
-			cert = std::make_unique<Poco::Crypto::X509Certificate>(ssl->peerCertificate());
-			cn = Poco::trim(Poco::toLower(cert->commonName()));
-			valid = ValidateCertificate(cid, *cert);
-			poco_debug(Logger(), fmt::format("{}: TLS complete, certificate valid={}", cid, valid));
-		} else {
-			poco_warning(Logger(), fmt::format("{}: Device has no certificate.", cid));
-		}
-
-		// Workers never register reactor observers. Hand off completed sockets
-		// to the reactor thread using a private, nonblocking Unix socket pair.
-		socket.setSendTimeout(pending.originalSendTimeout);
-		{
-			std::lock_guard lock(HandshakeMutex_);
-			if (HandshakeStopping_ || CompletedHandshakes_.size() >= MaxPendingHandshakes)
-				return;
-			CompletedHandshakes_.push_back({socket, std::move(cert), valid, cid, cn});
-		}
-		const char signal = 1;
-		ssize_t sent;
-		do {
-			sent = ::send(HandshakeSignalWriter_.impl()->sockfd(), &signal, 1, MSG_NOSIGNAL);
-		} while (sent < 0 && errno == EINTR);
-		// EAGAIN means a previous notification is already readable.
-		if (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
-			poco_warning(Logger(), "Cannot signal RTTY handshake completion.");
-	}
-
-	void RTTYS_server::onHandshakeReady(const Poco::AutoPtr<Poco::Net::ReadableNotification> &pNf) {
-		char buffer[64];
-		// A single read avoids starving other reactor handlers; the queue is
-		// drained even if multiple worker notifications have been coalesced.
-		(void)::recv(pNf->socket().impl()->sockfd(), buffer, sizeof(buffer), MSG_DONTWAIT);
-		std::deque<CompletedHandshake> ready;
-		{
-			std::lock_guard lock(HandshakeMutex_);
-			ready.swap(CompletedHandshakes_);
-		}
-		if (ready.empty() || HandshakeStopping_) return;
-		std::unique_lock lock(ServerMutex_, std::defer_lock);
-		if (!lock.try_lock_for(std::chrono::seconds(2))) {
-			poco_warning(Logger(), "RTTY too busy to attach device sockets.");
-			return;
-		}
-		for (auto &entry : ready) {
-			if (HandshakeStopping_) return;
-			try {
-				AddNewSocket(entry.socket, std::move(entry.cert), entry.valid, entry.cid, entry.cn);
-			} catch (const Poco::Exception &e) {
-				Logger().log(e);
-			} catch (const std::exception &e) {
-				LogStdException(e, "Cannot attach RTTY device socket.");
-			}
-		}
-	}
-
-	void RTTYS_server::CloseHandshakeSignal() {
-		if (NoSecurity_) return;
-		Reactor_.removeEventHandler(HandshakeSignalReader_,
-			Poco::NObserver<RTTYS_server, Poco::Net::ReadableNotification>(
-				*this, &RTTYS_server::onHandshakeReady));
-		HandshakeSignalReader_.close();
-		HandshakeSignalWriter_.close();
 	}
 
 	void RTTYS_server::RemoveClientEventHandlers(Poco::Net::WebSocket &Socket) {
@@ -473,17 +389,22 @@ namespace OpenWifi {
 		Poco::Timespan TS2(300, 100);
 		Socket.setReceiveTimeout(TS2);
 
-		Reactor_.addEventHandler(Socket,
-								 Poco::NObserver<RTTYS_server, Poco::Net::ReadableNotification>(
-									 *this, &RTTYS_server::onConnectedDeviceSocketReadable));
-		Reactor_.addEventHandler(Socket,
-								 Poco::NObserver<RTTYS_server, Poco::Net::ShutdownNotification>(
-									 *this, &RTTYS_server::onConnectedDeviceSocketShutdown));
-		Reactor_.addEventHandler(Socket,
-								 Poco::NObserver<RTTYS_server, Poco::Net::ErrorNotification>(
-									 *this, &RTTYS_server::onConnectedDeviceSocketError));
-		int fd = Socket.impl()->sockfd();
+		const int fd = Socket.impl()->sockfd();
 		Sockets_[fd] = std::make_unique<SecureSocketPair>(Socket, std::move(P), valid, cid, cn);
+		try {
+			Reactor_.addEventHandler(Socket,
+									 Poco::NObserver<RTTYS_server, Poco::Net::ReadableNotification>(
+										 *this, &RTTYS_server::onConnectedDeviceSocketReadable));
+			Reactor_.addEventHandler(Socket,
+									 Poco::NObserver<RTTYS_server, Poco::Net::ShutdownNotification>(
+										 *this, &RTTYS_server::onConnectedDeviceSocketShutdown));
+			Reactor_.addEventHandler(Socket,
+									 Poco::NObserver<RTTYS_server, Poco::Net::ErrorNotification>(
+										 *this, &RTTYS_server::onConnectedDeviceSocketError));
+		} catch (...) {
+			RemoveSocket(Socket);
+			throw;
+		}
 	}
 
 	void RTTYS_server::RemoveSocket(const Poco::Net::Socket &Socket) {
