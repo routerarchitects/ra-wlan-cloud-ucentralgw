@@ -33,6 +33,8 @@ helm/charts/*
 # Build dependencies temporary folder
 .build-deps/
 
-# Generated test key pairs
-/test_scripts/key_generation/*-private-key.pem
+# Generated private keys
+*-private-key.pem
+
+# Generated test public keys
 /test_scripts/key_generation/*-public-key.pem
