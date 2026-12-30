@@ -9,6 +9,9 @@
 
 #pragma once
 
+#include <chrono>
+#include <map>
+#include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <vector>
@@ -160,7 +163,9 @@ namespace OpenWifi {
 
 		inline auto UIAssets() { return RTTY_UIAssets_; }
 
-		bool CreateEndPoint(const std::string &Id, const std::string &Token,
+		enum class EndPointResult { Created, Busy, SessionLimit };
+
+		EndPointResult CreateEndPoint(const std::string &Id, const std::string &Token,
 							const std::string &UserName, const std::string &SerialNumber,
 							bool mTLS);
 
@@ -176,6 +181,28 @@ namespace OpenWifi {
 
 	  private:
 		void onTimer(Poco::Timer &timer);
+
+		// Reactor-owned until the reactor has joined. Socket identity survives fd reuse.
+		using Clock = std::chrono::steady_clock;
+		struct PendingTLS {
+			Clock::time_point deadline;
+			int interest = 0;
+			unsigned attempts = 0;
+			bool ready = false;
+			bool valid = false;
+			std::unique_ptr<Poco::Crypto::X509Certificate> cert;
+			std::string cid, cn;
+		};
+		static constexpr std::size_t MaxPendingTLS = 32;
+		std::map<Poco::Net::StreamSocket, PendingTLS> Pending_;
+		Poco::Net::Socket HandshakeTimer_;
+		void SetHandshakeTimer(bool enabled);
+		void onHandshakeTick(const Poco::AutoPtr<Poco::Net::ReadableNotification> &);
+		void onHandshakeRead(const Poco::AutoPtr<Poco::Net::ReadableNotification> &);
+		void onHandshakeWrite(const Poco::AutoPtr<Poco::Net::WritableNotification> &);
+		void onHandshakeError(const Poco::AutoPtr<Poco::Net::ErrorNotification> &);
+		void AdvanceHandshake(Poco::Net::StreamSocket socket);
+		void ForgetHandshake(Poco::Net::StreamSocket socket);
 
 		void onDeviceAccept(const Poco::AutoPtr<Poco::Net::ReadableNotification> &pNf);
 
@@ -246,7 +273,7 @@ namespace OpenWifi {
 		bool SendToClient(Poco::Net::WebSocket &WebSocket, const u_char *Buf, int len);
 		bool SendToClient(Poco::Net::WebSocket &WebSocket, const std::string &s);
 
-		std::mutex					ServerMutex_;
+		std::timed_mutex			ServerMutex_;
 		Poco::Net::SocketReactor 	Reactor_;
 		Poco::Thread 				ReactorThread_;
 		std::string 				RTTY_UIAssets_;
