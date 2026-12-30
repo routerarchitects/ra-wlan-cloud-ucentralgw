@@ -321,10 +321,10 @@ configProperties:
   openwifi.fileuploader.host.0.key.password: mypassword
   # Callback
   openwifi.callback.id: qblat6dfDHxQAZ6yMe6MrypBpgRDhQrhUtTOovOXAKAWU8qOvjjKKiUai4t9hGjA
-  openwifi.callback.0.localkey: t2dEOc88OIxVDb94mw7SLcLocgnCzZzzFoQ4JJv3OCU9UO6Ou5ds5Dh4CfBnHgrk
-  openwifi.callback.0.remotekey: t2dEOc88OIxVDb94mw7SLcLocgnCzZzzFoQ4JJv3OCU9UO6Ou5ds5Dh4CfBnHgrk
+  openwifi.callback.0.localkey: ""
+  openwifi.callback.0.remotekey: ""
   # rtty
-  rtty.token: 96181c567b4d0d98c50f127230068fa8
+  rtty.token: ""
   # Storage
   ## PostgreSQL
   storage.type.postgresql.username: stephb
