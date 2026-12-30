@@ -18,7 +18,9 @@ jobs:
       env:
         REGISTRY_AUTH: ucentral:${{ secrets.DOCKER_REGISTRY_PASSWORD }}
       run: | 
-        export PR_BRANCH_TAG=$(echo ${GITHUB_HEAD_REF#refs/heads/} | tr '/' '-')
+        PR_BRANCH_TAG="${GITHUB_HEAD_REF#refs/heads/}"
+        PR_BRANCH_TAG="${PR_BRANCH_TAG//\//-}"
+        export PR_BRANCH_TAG
 
         if [[ ! $PR_BRANCH_TAG =~ (main|master|release-*) ]]; then
           echo "PR branch is $PR_BRANCH_TAG, deleting Docker image"
