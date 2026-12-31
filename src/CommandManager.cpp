@@ -412,7 +412,7 @@ namespace OpenWifi {
 			}
 			StorageService()->SetCommandTimedOut(Cmd.UUID);
 		}
-		poco_information(MyLogger, fmt::format("Outstanding-requests {}", Remaining));
+		poco_debug(MyLogger, fmt::format("Outstanding-requests {}", Remaining));
 	}
 
 	bool CommandManager::IsCommandRunning(const std::string &C) {
@@ -643,7 +643,7 @@ namespace OpenWifi {
 							}
 
 							bool Sent;
-							poco_information(
+							poco_debug(
 								MyLogger,
 								fmt::format("{}: Serial={} Command={} Preparing execution.",
 											Cmd.UUID, Cmd.SerialNumber, Cmd.Command));
