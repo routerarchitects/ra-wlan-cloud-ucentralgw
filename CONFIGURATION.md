@@ -199,11 +199,13 @@ rtty.internal = true
 rtty.enabled = true
 rtty.server = rtty-tip.arilia.com
 rtty.port = 5912
-rtty.token = 96181c567b4d0d98c50f127230068fa8
+rtty.token =
 rtty.timeout = 60
 rtty.viewport = 5913
 rtty.assets = $OWGW_ROOT/rtty_ui
 ```
+
+Internal RTTY generates a token for each session. If external RTTY is configured, supply the token securely through deployment configuration. Do not commit an actual token.
 
 ### RADIUS proxy config
 If you are going to use the buil-in RADIUS proxy service, you need to enable this parameter and provide 

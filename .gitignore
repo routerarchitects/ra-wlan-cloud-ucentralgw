@@ -32,3 +32,9 @@ helm/charts/*
 .vscode/*
 # Build dependencies temporary folder
 .build-deps/
+
+# Generated private keys
+*-private-key.pem
+
+# Generated test public keys
+/test_scripts/key_generation/*-public-key.pem
