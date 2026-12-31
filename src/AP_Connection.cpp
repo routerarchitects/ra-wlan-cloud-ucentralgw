@@ -54,42 +54,53 @@ namespace OpenWifi {
 
 	void AP_Connection::DeviceDisconnectionCleanup(const std::string &SerialNumber,
 												   std::uint64_t uuid) {
-		if (KafkaManager()->Enabled()) {
-			NotifyKafkaDisconnect(SerialNumber, uuid);
-		}
-		RADIUSSessionTracker()->DeviceDisconnect(SerialNumber);
-		GWWebSocketNotifications::SingleDevice_t N;
-		N.content.serialNumber = SerialNumber;
-		GWWebSocketNotifications::DeviceDisconnected(N);
+		TeardownStep("Kafka disconnect notification failed", [&] {
+			if (KafkaManager()->Enabled()) NotifyKafkaDisconnect(SerialNumber, uuid);
+		});
+		TeardownStep("RADIUS session cleanup failed", [&] {
+			RADIUSSessionTracker()->DeviceDisconnect(SerialNumber, State_.sessionId);
+		});
+		TeardownStep("UI disconnect notification failed", [&] {
+			GWWebSocketNotifications::SingleDevice_t N;
+			N.content.serialNumber = SerialNumber;
+			GWWebSocketNotifications::DeviceDisconnected(N);
+		});
 	}
 
 	void AP_Connection::ProcessWebSocketPayload(const std::string &Payload) {
 		Poco::JSON::Parser Parser;
 		auto Message = Parser.parse(Payload).extract<Poco::JSON::Object::Ptr>();
+		// Keep diagnostics independent of reply dispatch and omit raw payloads.
+		try {
+			if (Logger_.trace()) {
+				poco_trace(Logger_, fmt::format(
+					"WS-MESSAGE({}): session={} bytes={} method={:.128} rpc_id={:.128}",
+					CId_, State_.sessionId, Payload.size(),
+					Message->has(uCentralProtocol::METHOD) ? Message->get(uCentralProtocol::METHOD).toString() : "-",
+					Message->has(uCentralProtocol::ID) ? Message->get(uCentralProtocol::ID).toString() : "-"));
+			}
+		} catch (...) {
+			// A failed diagnostic conversion must not interrupt dispatch.
+		}
 		const bool HasJSONRPC = Message->has(uCentralProtocol::JSONRPC);
 		if (HasJSONRPC && Message->has(uCentralProtocol::METHOD) &&
 			Message->has(uCentralProtocol::PARAMS)) {
 			ProcessJSONRPCEvent(Message);
 		} else if (Message->has(uCentralProtocol::ID) &&
 				   CommandManager()->CompleteOnlineOnlyReply(SerialNumberInt_, Message)) {
-			poco_trace(Logger_, fmt::format("RPC-RESULT({}): payload: {}", CId_, Payload));
+			return;
 		} else if (HasJSONRPC &&
 				   (Message->has(uCentralProtocol::RESULT) || Message->has(uCentralProtocol::ERROR)) &&
 				   Message->has(uCentralProtocol::ID)) {
-			poco_trace(Logger_, fmt::format("RPC-RESULT({}): payload: {}", CId_, Payload));
 			ProcessJSONRPCResult(Message);
 		} else if (HasJSONRPC) {
-			poco_warning(Logger_, fmt::format("INVALID-PAYLOAD({}): Payload is not JSON-RPC 2.0: {}",
-											 CId_, Payload));
+			poco_warning(Logger_, fmt::format("INVALID-PAYLOAD({}): invalid JSON-RPC envelope bytes={}",
+											 CId_, Payload.size()));
 		} else if (Message->has(uCentralProtocol::RADIUS)) {
 			ProcessIncomingRadiusData(Message);
 		} else {
-			std::ostringstream MessageText;
-			Message->stringify(MessageText);
-			poco_warning(
-				Logger_,
-				fmt::format("FRAME({}): illegal transaction header, missing 'jsonrpc': {}",
-							CId_, MessageText.str()));
+			poco_warning(Logger_, fmt::format("FRAME({}): missing jsonrpc header session={} bytes={}",
+											 CId_, State_.sessionId, Payload.size()));
 			Errors_++;
 		}
 	}
@@ -130,8 +141,8 @@ namespace OpenWifi {
 				if (Utils::ExtractBase64CompressedData(CompressedData, UncompressedData,
 													   compress_sz)) {
 					poco_trace(Logger_,
-							   fmt::format("EVENT({}): Found compressed payload expanded to '{}'.",
-										   CId_, UncompressedData));
+							   fmt::format("EVENT({}): session={} method={:.128} compressed_bytes={} expanded_bytes={}",
+										 CId_, State_.sessionId, Method, CompressedData.size(), UncompressedData.size()));
 					Poco::JSON::Parser Parser;
 					ParamsObj = Parser.parse(UncompressedData).extract<Poco::JSON::Object::Ptr>();
 				} else {
@@ -252,7 +263,7 @@ namespace OpenWifi {
 
 	bool AP_Connection::StartTelemetry(uint64_t RPCID,
 									   const std::vector<std::string> &TelemetryTypes) {
-		poco_information(Logger_, fmt::format("TELEMETRY({}): Starting.", CId_));
+		poco_debug(Logger_, fmt::format("TELEMETRY({}): Starting.", CId_));
 		Poco::JSON::Object StartMessage;
 		StartMessage.set("jsonrpc", "2.0");
 		StartMessage.set("method", "telemetry");
@@ -278,7 +289,7 @@ namespace OpenWifi {
 	}
 
 	bool AP_Connection::StopTelemetry(uint64_t RPCID) {
-		poco_information(Logger_, fmt::format("TELEMETRY({}): Stopping.", CId_));
+		poco_debug(Logger_, fmt::format("TELEMETRY({}): Stopping.", CId_));
 		Poco::JSON::Object StopMessage;
 		StopMessage.set("jsonrpc", "2.0");
 		StopMessage.set("method", "telemetry");
@@ -415,13 +426,14 @@ namespace OpenWifi {
 	}
 
 	void AP_Connection::ProcessIncomingRadiusData(const Poco::JSON::Object::Ptr &Doc) {
+		if (Dead_ || !DeviceSessionStarted_) return;
 		if (Doc->has(uCentralProtocol::RADIUSDATA)) {
 			auto Type = Doc->get(uCentralProtocol::RADIUS).toString();
 			if (Type == uCentralProtocol::RADIUSACCT) {
 				auto Data = Doc->get(uCentralProtocol::RADIUSDATA).toString();
 				auto DecodedData = Base64Decode(Data);
 				RADIUS_proxy_server()->SendAccountingData(SerialNumber_, DecodedData.c_str(),
-														  DecodedData.size());
+														  DecodedData.size(), State_.sessionId);
 			} else if (Type == uCentralProtocol::RADIUSAUTH) {
 				auto Data = Doc->get(uCentralProtocol::RADIUSDATA).toString();
 				auto DecodedData = Base64Decode(Data);
